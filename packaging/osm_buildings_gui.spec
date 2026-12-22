@@ -61,7 +61,8 @@ def collect_backend(backend, directory):
 try:
     load_backend(home, collect_backend)
 except ImportError as error:
-    print(f"跳过可选底图组件：{error}")
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(f"Skipping optional basemap backend: {error}".encode(encoding, "replace").decode(encoding))
 
 EXCLUDES = [
     "PyInstaller",
