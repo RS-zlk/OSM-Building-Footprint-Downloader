@@ -597,7 +597,7 @@ class DownloadBuildingsTests(unittest.TestCase):
                 with mock.patch.object(app, "fetch_json", return_value={"elements": []}) as fetch:
                     app.collect_tile_responses(["a"], [tile], 10, 0, None, None, 1, cache, False, False)
                 fetch.assert_called_once()
-                self.assertEqual(json.loads(path.read_text()), {"elements": []})
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"elements": []})
             self.assertEqual(len({call.args[0] for call in replace.call_args_list}), 4)
             self.assertEqual(list(cache.iterdir()), [path])
 

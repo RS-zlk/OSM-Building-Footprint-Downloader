@@ -333,10 +333,10 @@ class GuiInteractionTests(unittest.TestCase):
                     # Simulate upstream lookup by date on a case-insensitive filesystem.
                     png = base / directory.name.lower() / "2024-01-01.png"
                     if png.exists():
-                        self.assertEqual(png.read_text(), repr(params))
+                        self.assertEqual(png.read_text(encoding="utf-8"), repr(params))
                     else:
                         png.parent.mkdir()
-                        png.write_text(repr(params))
+                        png.write_text(repr(params), encoding="utf-8")
                 self.assertEqual(len(list(base.iterdir())), len(requests))
 
     def test_mixed_result_and_precancelled_summary(self):

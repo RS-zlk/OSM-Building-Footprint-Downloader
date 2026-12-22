@@ -108,7 +108,7 @@ class TiffGetterAdapterTests(unittest.TestCase):
                     payload["options"] = {"endpoints": ["https://valid.example", url]}
                     request.write_text(json.dumps(payload), encoding="utf-8")
                     self.assertEqual(adapter.main(["--request", str(request), "--result", str(result)]), 2)
-                    self.assertEqual(json.loads(result.read_text())["exit_code"], 2)
+                    self.assertEqual(json.loads(result.read_text(encoding="utf-8"))["exit_code"], 2)
             run.assert_not_called()
             payload["options"] = {"endpoints": []}
             self.assertEqual(adapter.parse_request(payload)["endpoints"], adapter.downloader.DEFAULT_ENDPOINTS)
@@ -129,7 +129,7 @@ class TiffGetterAdapterTests(unittest.TestCase):
                     payload["options"] = {"endpoints": [url]}
                     request.write_text(json.dumps(payload), encoding="utf-8")
                     self.assertEqual(adapter.main(["--request", str(request), "--result", str(result)]), 2)
-                    self.assertEqual(json.loads(result.read_text())["exit_code"], 2)
+                    self.assertEqual(json.loads(result.read_text(encoding="utf-8"))["exit_code"], 2)
             fetch.assert_not_called()
 
     def test_c1_controls_rejected_before_stripping_and_network(self):
@@ -143,7 +143,7 @@ class TiffGetterAdapterTests(unittest.TestCase):
                     payload["options"] = {"endpoints": [url]}
                     request.write_text(json.dumps(payload), encoding="utf-8")
                     self.assertEqual(adapter.main(["--request", str(request), "--result", str(result)]), 2)
-                    self.assertEqual(json.loads(result.read_text())["exit_code"], 2)
+                    self.assertEqual(json.loads(result.read_text(encoding="utf-8"))["exit_code"], 2)
             fetch.assert_not_called()
 
     def test_valid_local_ip_and_rooted_endpoint_names(self):
@@ -160,7 +160,7 @@ class TiffGetterAdapterTests(unittest.TestCase):
             payload["aoi"] = {"mode": "shp", "path": str(path)}
             request.write_text(json.dumps(payload), encoding="utf-8")
             self.assertEqual(adapter.main(["--request", str(request), "--result", str(result)]), 2)
-            record = json.loads(result.read_text())
+            record = json.loads(result.read_text(encoding="utf-8"))
             self.assertEqual((record["status"], record["exit_code"]), ("failed", 2))
             self.assertIn(str(path), record["detail"])
             run.assert_not_called()
@@ -175,12 +175,12 @@ class TiffGetterAdapterTests(unittest.TestCase):
                 argv = ["--request", str(request), "--result", str(result), "--events", str(root if code == 4 else events)]
                 with self.subTest(extra=extra), mock.patch.object(adapter.downloader, "load_study_area", side_effect=RuntimeError("bad CRS")):
                     self.assertEqual(adapter.main(argv), code)
-                    record = json.loads(result.read_text())
+                    record = json.loads(result.read_text(encoding="utf-8"))
                     self.assertEqual((record["status"], record["exit_code"]), ("failed", code))
                     self.assertTrue(record["detail"])
                     self.assertEqual(record["request_id"], payload["request_id"])
                     if code == 2:
-                        self.assertEqual(json.loads(events.read_text().splitlines()[-1])["item"]["exit_code"], 2)
+                        self.assertEqual(json.loads(events.read_text(encoding="utf-8").splitlines()[-1])["item"]["exit_code"], 2)
             run.assert_not_called()
 
     def test_events_closed_if_failure_summary_cannot_be_written(self):
@@ -189,7 +189,7 @@ class TiffGetterAdapterTests(unittest.TestCase):
             writer.return_value.emit.side_effect = OSError("full")
             self.assertEqual(adapter.main(["--request", str(result), "--result", str(result)]), 4)
             writer.return_value.close.assert_called_once()
-            self.assertEqual(json.loads(result.read_text())["detail"], "full")
+            self.assertEqual(json.loads(result.read_text(encoding="utf-8"))["detail"], "full")
 
     def test_run_request_success_writes_assets_and_events(self):
         """成功请求应写出数据、元数据，并产生 log、progress 与 run_summary 事件。"""
