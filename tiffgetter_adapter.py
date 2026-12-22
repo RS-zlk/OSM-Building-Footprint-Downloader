@@ -5,11 +5,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import threading
 import time
+import unicodedata
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import download_buildings as downloader
 
@@ -55,6 +59,17 @@ class EventWriter:
             self._handle.close()
 
 
+def finite_number(value: Any, field: str) -> float:
+    if type(value) not in (int, float):
+        raise ValueError(f"{field} 必须是有限数字。")
+    try:
+        if math.isfinite(value):
+            return float(value)
+    except OverflowError:
+        pass
+    raise ValueError(f"{field} 必须是有限数字。")
+
+
 def parse_request(payload: dict[str, Any]) -> dict[str, Any]:
     """校验请求 JSON 并返回规范化后的执行参数。"""
     if not isinstance(payload, dict):
@@ -74,7 +89,7 @@ def parse_request(payload: dict[str, Any]) -> dict[str, Any]:
         raw_bbox = aoi.get("bbox")
         if not isinstance(raw_bbox, list) or len(raw_bbox) != 4:
             raise ValueError("aoi.bbox 必须是包含四个数值的列表。")
-        bbox = [float(value) for value in raw_bbox]
+        bbox = [finite_number(value, "aoi.bbox") for value in raw_bbox]
         downloader.validate_bbox(bbox)
     elif mode == "shp":
         aoi_path = aoi.get("path")
@@ -101,19 +116,21 @@ def parse_request(payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(fmt, str) or fmt not in FORMAT_SUFFIXES:
             raise ValueError("output.formats 只能包含 geojson、shp 或 gpkg。")
     options = payload.get("options", {})
-    if options is None:
-        options = {}
     if not isinstance(options, dict):
         raise ValueError("options 必须是 JSON 对象。")
+    for name in ("jobs", "max_tiles", "retries", "timeout", "deadline"):
+        if name in options and type(options[name]) is not int:
+            raise ValueError(f"options.{name} 必须是整数。")
     jobs = options.get("jobs", 1)
     if not 1 <= jobs <= 8:
         raise ValueError("options.jobs 必须在 1 到 8 之间。")
-    tile_size = options.get("tile_size", 0.05)
+    tile_size = finite_number(options.get("tile_size", 0.05), "options.tile_size")
     if tile_size < 0:
         raise ValueError("options.tile_size 必须大于等于 0。")
     max_tiles = options.get("max_tiles", 2000)
     if max_tiles < 1:
         raise ValueError("options.max_tiles 必须大于等于 1。")
+    downloader.split_bbox(bbox, tile_size, max_tiles)
     retries = options.get("retries", 2)
     if retries < 0:
         raise ValueError("options.retries 必须大于等于 0。")
@@ -130,12 +147,28 @@ def parse_request(payload: dict[str, Any]) -> dict[str, Any]:
     raw_endpoints = options.get("endpoints", [])
     if not isinstance(raw_endpoints, list):
         raise ValueError("options.endpoints 必须是列表。")
-    endpoints = tuple(raw_endpoints) if raw_endpoints else downloader.DEFAULT_ENDPOINTS
+    for value in raw_endpoints:
+        # urlsplit and strip both discard some control characters.
+        if not isinstance(value, str) or any(unicodedata.category(c) == "Cc" for c in value):
+            raise ValueError("options.endpoints 必须为不含控制字符的 URL 字符串。")
+        endpoint = value.strip()
+        try:
+            parsed = urlsplit(endpoint)
+            port = parsed.port
+        except ValueError as error:
+            raise ValueError("options.endpoints 包含无效的服务器地址或端口。") from error
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or port == 0 or parsed.netloc.endswith(":") or any(c.isspace() for c in endpoint):
+            raise ValueError("options.endpoints 必须使用有效的 HTTP 或 HTTPS 地址。")
+        if not all(parsed.hostname.removesuffix(".").split(".")):
+            raise ValueError("options.endpoints 的主机名不能含有空标签。")
+    endpoints = tuple(value.strip() for value in raw_endpoints) or downloader.DEFAULT_ENDPOINTS
     cache_dir_value = options.get("cache_dir")
     if cache_dir_value is not None and not isinstance(cache_dir_value, str):
         raise ValueError("options.cache_dir 必须是字符串或 null。")
     cache_dir = Path(cache_dir_value) if cache_dir_value else None
     refresh_cache = options.get("refresh_cache", False)
+    if not isinstance(refresh_cache, bool):
+        raise ValueError("options.refresh_cache 必须是布尔值。")
     raw_values = options.get("building_values", [])
     if not isinstance(raw_values, list) or not all(isinstance(value, str) for value in raw_values):
         raise ValueError("options.building_values 必须是字符串列表。")
@@ -236,29 +269,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--events", type=Path, help="可选的事件 NDJSON 输出路径。")
     args = parser.parse_args(argv)
     started_at = utc_timestamp()
-    payload: Any = None
-    events = EventWriter(args.events)
     request_id = ""
     try:
         payload = json.loads(args.request.read_text(encoding="utf-8"))
-        config = parse_request(payload)
-    except (OSError, ValueError, TypeError) as error:
         if isinstance(payload, dict) and isinstance(payload.get("request_id"), str):
             request_id = payload["request_id"]
-        events.emit("log", request_id, {"message": str(error)})
-        events.emit("run_summary", request_id, {"status": "failed", "exit_code": 2, "feature_count": 0, "diagnostics": zero_diagnostics()})
-        events.close()
-        return finish(args.result, build_result(request_id, "failed", 2, started_at, [], zero_diagnostics(), str(error)), 2)
-    request_id = config["request_id"]
+        config = parse_request(payload)
+    except (OSError, ValueError, TypeError, RuntimeError) as error:
+        config = None
+        result = build_result(request_id, "failed", 2, started_at, [], zero_diagnostics(), str(error))
+
     try:
-        result = run_request(config, events, started_at)
-    except Exception as error:
-        events.emit("log", request_id, {"message": str(error)})
-        events.emit("run_summary", request_id, {"status": "failed", "exit_code": 4, "feature_count": 0, "diagnostics": zero_diagnostics()})
-        events.close()
-        return finish(args.result, build_result(request_id, "failed", 4, started_at, [], zero_diagnostics(), str(error)), 4)
-    events.close()
-    return finish(args.result, result, 0)
+        with closing(EventWriter(args.events)) as events:
+            if config is not None:
+                try:
+                    result = run_request(config, events, started_at)
+                except Exception as error:
+                    result = build_result(request_id, "failed", 4, started_at, [], zero_diagnostics(), str(error))
+            exit_code = result["exit_code"]
+            if exit_code:
+                events.emit("log", request_id, {"message": result["detail"]})
+                events.emit("run_summary", request_id, {"status": "failed", "exit_code": exit_code, "feature_count": 0, "diagnostics": zero_diagnostics()})
+    except OSError as error:
+        exit_code = 4
+        result = build_result(request_id, "failed", exit_code, started_at, [], zero_diagnostics(), str(error))
+    return finish(args.result, result, exit_code)
 
 
 if __name__ == "__main__":

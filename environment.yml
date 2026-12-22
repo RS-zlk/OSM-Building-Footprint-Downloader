@@ -3,9 +3,11 @@ channels:
   - conda-forge
 dependencies:
   - python=3.11
-  - pyproj
-  - pyshp
-  - shapely
+  - certifi>=2023.7.22
+  - pyproj>=3.4
+  - pyshp>=2.3,<3
+  - shapely>=2.0
+  - fiona>=1.9
   - pip
   - pip:
       - customtkinter==5.2.2

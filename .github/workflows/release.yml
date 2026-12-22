@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      create_draft_release:
+        description: "同时创建 GitHub Draft Release（仅在需要生成草稿发行版时勾选）"
+        type: boolean
+        default: false
+      release_tag:
+        description: "手动创建草稿发行版时使用的标签名（如 v2.1.0）"
+        type: string
+        default: "v2.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Conda
+        uses: conda-incubator/setup-miniconda@v3
+        with:
+          auto-update-conda: true
+          python-version: "3.11"
+          environment-file: environment.yml
+          activate-environment: osm-buildings
+      - name: Install shared conda-forge rasterio (avoids duplicate GDAL/PROJ)
+        shell: bash -l {0}
+        run: conda install -y -c conda-forge "rasterio>=1.3"
+      - name: Install project with GUI, GPKG, basemap, and dev extras
+        shell: bash -l {0}
+        run: python -m pip install -e ".[gui,gpkg,basemap,dev]"
+      - name: Run test suite
+        shell: bash -l {0}
+        run: python -m unittest -v
+      - name: Build Windows executables
+        shell: bash -l {0}
+        run: |
+          python -m PyInstaller packaging/osm_buildings_cli.spec --noconfirm --distpath build/exe --workpath build/pyinstaller
+          python -m PyInstaller packaging/osm_buildings_gui.spec --noconfirm --distpath build/exe --workpath build/pyinstaller
+      - name: Package Windows zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build/release | Out-Null
+          Compress-Archive -Path build/exe/osm-buildings-gui.exe,build/exe/osm-buildings-cli.exe -DestinationPath build/release/OSM-Building-Downloader-Windows-x64.zip -Force
+      - name: Upload Windows release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: OSM-Building-Downloader-Windows-x64
+          path: build/release/OSM-Building-Downloader-Windows-x64.zip
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Conda
+        uses: conda-incubator/setup-miniconda@v3
+        with:
+          auto-update-conda: true
+          python-version: "3.11"
+          environment-file: environment.yml
+          activate-environment: osm-buildings
+      - name: Install shared conda-forge rasterio (avoids duplicate GDAL/PROJ)
+        shell: bash -l {0}
+        run: conda install -y -c conda-forge "rasterio>=1.3"
+      - name: Install project with GUI, GPKG, basemap, and dev extras
+        shell: bash -l {0}
+        run: python -m pip install -e ".[gui,gpkg,basemap,dev]"
+      - name: Run test suite
+        shell: bash -l {0}
+        run: python -m unittest -v
+      - name: Build macOS DMG
+        shell: bash -l {0}
+        run: PYTHON=python bash packaging/build_dmg.sh
+      - name: Upload macOS DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: OSM-Building-Downloader-macOS
+          path: build/release/*.dmg
+
+  publish-draft-release:
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_draft_release)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Download Windows archive
+        uses: actions/download-artifact@v4
+        with:
+          name: OSM-Building-Downloader-Windows-x64
+          path: release-assets
+      - name: Download macOS DMG
+        uses: actions/download-artifact@v4
+        with:
+          name: OSM-Building-Downloader-macOS
+          path: release-assets
+      - name: Generate SHA256 checksums
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+      - name: Create Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+        run: |
+          cat <<'EOF' > release-notes.md
+          ## 安装说明（内置建筑轮廓下载与 TiffGetter 底图支持）
+
+          - **Windows (x64)**：解压 `OSM-Building-Downloader-Windows-x64.zip`，保持 `osm-buildings-gui.exe` 与 `osm-buildings-cli.exe` 在同一目录，双击 `osm-buildings-gui.exe` 运行。
+          - **macOS (Apple Silicon)**：打开 `.dmg` 并将 `OSM Building Downloader.app` 拖入「应用程序（Applications）」。默认输出位于 `~/Documents/OSM-Building-Downloader`。
+            - 因未进行 Apple 开发者公证，首次打开如提示“无法验证开发者”或“已损坏”，请在终端执行一次放行命令后再打开：
+              ```bash
+              xattr -cr "/Applications/OSM Building Downloader.app"
+              ```
+          EOF
+          gh release create "$TAG_NAME" release-assets/* \
+            --draft \
+            --title "OSM Building Footprint Downloader $TAG_NAME" \
+            --notes-file release-notes.md

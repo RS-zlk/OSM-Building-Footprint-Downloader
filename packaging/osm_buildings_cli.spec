@@ -3,6 +3,8 @@
 
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_data_files
+
 # SPECPATH 是 spec 文件所在目录（packaging），仓库根目录为其上一级
 ROOT = Path(SPECPATH).resolve().parent
 
@@ -10,12 +12,27 @@ a = Analysis(
     [str(ROOT / "download_buildings.py")],
     pathex=[str(ROOT)],
     binaries=[],
-    datas=[],
-    hiddenimports=[],
+    datas=collect_data_files("certifi"),
+    hiddenimports=["certifi"],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        "PyInstaller",
+        "mypy",
+        "ruff",
+        "pytest",
+        "_pytest",
+        "pip",
+        "tkinter",
+        "customtkinter",
+        "lib2to3",
+        "pydoc",
+        "doctest",
+        "matplotlib",
+        "scipy",
+        "pandas",
+    ],
     noarchive=False,
 )
 

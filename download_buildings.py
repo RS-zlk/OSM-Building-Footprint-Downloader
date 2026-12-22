@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download current or historical OSM building footprints as GeoJSON or SHP."""
+"""Download current or historical OSM building footprints as GeoJSON, SHP or GeoPackage."""
 
 from __future__ import annotations
 
@@ -11,13 +11,18 @@ import importlib.util
 import json
 import math
 import os
+import ssl
+import struct
 import sys
 import time
+import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from itertools import product
 from pathlib import Path
-from typing import Any, Callable, Iterable
-from urllib.error import HTTPError, URLError
+from typing import Any, Callable, Iterable, Iterator
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -30,8 +35,15 @@ if _PROJ_DATA.is_dir():
 
 import shapefile  # noqa: E402
 from pyproj import CRS, Transformer, datadir  # noqa: E402
+from shapely import STRtree, transform  # noqa: E402
+from shapely.errors import ShapelyError  # noqa: E402
 from shapely.geometry import LineString, MultiPolygon, Polygon, mapping, shape  # noqa: E402
-from shapely.ops import polygonize, transform, unary_union  # noqa: E402
+from shapely.ops import linemerge, unary_union  # noqa: E402
+
+try:
+    import certifi
+except ImportError:
+    certifi = None  # type: ignore[assignment]
 
 try:
     # Prefer Fiona's bundled database for pip wheels over inherited system paths.
@@ -45,6 +57,9 @@ try:
 except ImportError:
     fiona = None  # type: ignore[assignment]
 
+FIONA_REQUIRED = 'Writing GeoPackage requires fiona. Install it with pip install "osm-building-downloader[gpkg]".'
+OUTPUT_ERRORS = (OSError, ValueError, RuntimeError, shapefile.ShapefileException) + ((fiona.errors.FionaError,) if fiona is not None else ())
+
 DEFAULT_ENDPOINTS = (
     "https://overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
@@ -52,6 +67,7 @@ DEFAULT_ENDPOINTS = (
 USER_AGENT = "osm-building-downloader/2.1 (local data export)"
 # 丢弃与过滤诊断项的固定顺序，保证 CLI 摘要与元数据输出稳定
 DIAGNOSTIC_KEYS = ("invalid_geometry", "incomplete_relation", "non_polygon", "duplicate_member_way", "unsupported_element", "filtered_elements")
+MAX_RETRY_AFTER_SECONDS = 120
 CURRENT_CACHE_MAX_AGE = 24 * 60 * 60
 
 if _PROJ_DATA.is_dir():
@@ -101,13 +117,10 @@ def parse_snapshot_date(value: str | None) -> str | None:
 def load_study_area(path: Path, crs_override: str | None) -> Any:
     """Load all polygonal SHP features, transform them to WGS84, and dissolve them."""
     try:
-        reader = shapefile.Reader(str(path))
-    except (OSError, shapefile.ShapefileException) as error:
+        with shapefile.Reader(str(path)) as reader:
+            geometries = [shape(record.shape.__geo_interface__) for record in reader.shapeRecords() if record.shape.shapeType != shapefile.NULL]
+    except (OSError, struct.error, shapefile.ShapefileException, ShapelyError) as error:
         raise ValueError(f"Could not read shapefile {path}: {error}") from error
-    try:
-        geometries = [shape(record.shape.__geo_interface__) for record in reader.shapeRecords() if record.shape.shapeType != shapefile.NULL]
-    finally:
-        reader.close()
     if not geometries:
         raise ValueError(f"Shapefile {path} contains no geometries.")
     if not all(geometry.geom_type in {"Polygon", "MultiPolygon"} for geometry in geometries):
@@ -119,12 +132,24 @@ def load_study_area(path: Path, crs_override: str | None) -> Any:
         if not prj_path.exists():
             raise ValueError(f"Missing {prj_path.name}. Provide --shp-crs to specify the shapefile CRS.")
         source_crs = CRS.from_wkt(prj_path.read_text(encoding="utf-8"))
-    area = unary_union(geometries)
-    if source_crs != CRS.from_epsg(4326):
-        transformer = Transformer.from_crs(source_crs, "EPSG:4326", always_xy=True)
-        area = transform(transformer.transform, area)
-    if area.is_empty or not area.is_valid:
-        raise ValueError("Study-area geometry is empty or invalid.")
+    try:
+        for index, geometry in enumerate(geometries, start=1):
+            if geometry.is_empty or not geometry.is_valid:
+                raise ValueError(f"Shapefile {path} contains an empty or invalid polygon at feature {index}.")
+        area = unary_union(geometries)
+        if source_crs != CRS.from_epsg(4326):
+            transformer = Transformer.from_crs(source_crs, "EPSG:4326", always_xy=True)
+
+            def reproject(coords: Any) -> Any:
+                projected = coords.copy()
+                projected[:, 0], projected[:, 1] = transformer.transform(coords[:, 0], coords[:, 1])
+                return projected
+
+            area = transform(area, reproject)
+        if area.is_empty or not area.is_valid:
+            raise ValueError(f"Study-area geometry in {path} is empty or invalid.")
+    except ShapelyError as error:
+        raise ValueError(f"Could not process geometry in {path}: {error}") from error
     west, south, east, north = area.bounds
     validate_bbox([south, west, north, east])
     return area
@@ -132,16 +157,42 @@ def load_study_area(path: Path, crs_override: str | None) -> Any:
 
 def split_bbox(bbox: list[float], tile_size: float, max_tiles: int) -> list[list[float]]:
     validate_bbox(bbox)
-    if tile_size <= 0:
+    if not math.isfinite(tile_size) or tile_size < 0:
+        raise ValueError("--tile-size must be finite and non-negative.")
+    if tile_size == 0:
         return [bbox]
     if max_tiles < 1:
         raise ValueError("--max-tiles must be at least 1.")
     south, west, north, east = bbox
-    rows = math.ceil((north - south) / tile_size)
-    columns = math.ceil((east - west) / tile_size)
+
+    def count(start: float, end: float) -> int:
+        span = end - start
+        ratio = span / tile_size
+        if not math.isfinite(ratio):
+            raise ValueError("--tile-size is too small for --max-tiles.")
+        # Subtraction of nearby coordinates can lose precision before division.
+        nearest = round(ratio)
+        tolerance = 4 * max(math.ulp(start), math.ulp(end), math.ulp(span))
+        if nearest and abs(nearest * tile_size - span) <= tolerance:
+            return nearest
+        return max(1, math.ceil(ratio))
+
+    rows, columns = count(south, north), count(west, east)
     if rows * columns > max_tiles:
         raise ValueError(f"Query would create {rows * columns} tiles, exceeding --max-tiles={max_tiles}. Increase --tile-size or --max-tiles.")
-    return [[lat, lon, min(lat + tile_size, north), min(lon + tile_size, east)] for lat in (south + row * tile_size for row in range(rows)) for lon in (west + column * tile_size for column in range(columns))]
+
+    def intervals(start: float, end: float, n: int) -> list[tuple[float, float]]:
+        edges = [start]
+        for index in range(1, n):
+            edge = start + index * tile_size
+            if edges[-1] < edge < end:
+                edges.append(edge)
+        edges.append(end)
+        return list(zip(edges, edges[1:]))
+
+    latitudes = intervals(south, north, rows)
+    longitudes = intervals(west, east, columns)
+    return [[s, w, n, e] for s, n in latitudes for w, e in longitudes]
 
 
 def tile_progress_line(index: int, total: int, bbox: list[float]) -> str:
@@ -155,10 +206,20 @@ def overpass_query(bbox: list[float], timeout: int, snapshot_date: str | None) -
     return f'[out:json][timeout:{timeout}]{date_clause};(way["building"]({south},{west},{north},{east});relation["building"]["type"="multipolygon"]({south},{west},{north},{east}););out geom;'
 
 
+def _ssl_context() -> ssl.SSLContext:
+    """构造 HTTPS 校验上下文：在系统默认证书之外补充 certifi，避免打包环境缺少 CA 证书链。"""
+    context = ssl.create_default_context()
+    if certifi is not None:
+        cafile = certifi.where()
+        if cafile and Path(cafile).is_file():
+            context.load_verify_locations(cafile=cafile)
+    return context
+
+
 def fetch_json(endpoint: str, query: str, timeout: float) -> dict[str, Any]:
     """请求 Overpass 接口并解析 JSON，超时值由调用方直接决定。"""
     request = Request(endpoint, data=urlencode({"data": query}).encode("utf-8"), headers={"User-Agent": USER_AGENT})
-    with urlopen(request, timeout=timeout) as response:
+    with urlopen(request, timeout=timeout, context=_ssl_context()) as response:
         return json.load(response)
 
 
@@ -170,45 +231,103 @@ def retry_after_seconds(value: str | None) -> float | None:
     if not text:
         return None
     try:
-        return float(text)
+        seconds = float(text)
+        return max(seconds, 0.0) if math.isfinite(seconds) else None
     except ValueError:
         pass
     try:
         target = parsedate_to_datetime(text)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
     if target.tzinfo is None:
         target = target.replace(tzinfo=timezone.utc)
     return max((target - datetime.now(timezone.utc)).total_seconds(), 0.0)
 
 
+def valid_overpass_geometry(points: Any) -> bool:
+    """Missing geometry is handled by feature diagnostics, malformed points require a retry."""
+    if points is None:
+        return True
+    if not isinstance(points, list):
+        return False
+    for point in points:
+        if not isinstance(point, dict):
+            return False
+        for key in ("lon", "lat"):
+            value = point.get(key)
+            try:
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                    return False
+            except OverflowError:
+                return False
+    return True
+
+
+def valid_osm_identity(item: Any, key: str) -> bool:
+    return isinstance(item, dict) and item.get("type") in ("way", "node", "relation") and type(item.get(key)) is int
+
+
+def checked_response(response: Any) -> dict[str, Any]:
+    """Overpass can report a failed or partial query with HTTP 200."""
+    if not isinstance(response, dict) or not isinstance(response.get("elements"), list):
+        raise http.client.HTTPException("Invalid Overpass response: expected an elements list.")
+    remark = str(response.get("remark") or "").lower()
+    if any(marker in remark for marker in ("error", "timeout", "timed out")):
+        raise http.client.HTTPException(f"Overpass: {remark}")
+    for element in response["elements"]:
+        if not valid_osm_identity(element, "id"):
+            raise http.client.HTTPException("Invalid Overpass element.")
+        tags = element.get("tags")
+        if tags is not None and (not isinstance(tags, dict) or isinstance(tags.get("building"), (list, dict))):
+            raise http.client.HTTPException("Invalid Overpass tags.")
+        if not valid_overpass_geometry(element.get("geometry")):
+            raise http.client.HTTPException("Invalid Overpass geometry.")
+        members = element.get("members")
+        if members is None:
+            continue
+        if not isinstance(members, list):
+            raise http.client.HTTPException("Invalid Overpass members.")
+        for member in members:
+            if not valid_osm_identity(member, "ref"):
+                raise http.client.HTTPException("Invalid Overpass member type or ref.")
+            if member.get("role") is not None and not isinstance(member["role"], str):
+                raise http.client.HTTPException("Invalid Overpass member role.")
+            if not valid_overpass_geometry(member.get("geometry")):
+                raise http.client.HTTPException("Invalid Overpass member geometry.")
+    return response
+
+
 def query_tile(endpoints: Iterable[str], bbox: list[float], timeout: int, retries: int, snapshot_date: str | None, deadline: float | None = None) -> dict[str, Any]:
     """查询单个分块，按端点与重试次数请求，并遵守总时限与 Retry-After。"""
+    endpoints = tuple(endpoints)
+    if not endpoints:
+        raise ValueError("At least one Overpass endpoint is required.")
     query = overpass_query(bbox, timeout, snapshot_date)
     errors: list[str] = []
-    for endpoint in endpoints:
+    for index, endpoint in enumerate(endpoints):
         for attempt in range(retries + 1):
             request_timeout = float(timeout + 15)
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("已超出总时限（--deadline）")
-                request_timeout = max(min(timeout + 15, remaining), 1)
+                request_timeout = min(request_timeout, remaining)
             try:
-                return fetch_json(endpoint, query, request_timeout)
-            except HTTPError as error:
+                return checked_response(fetch_json(endpoint, query, request_timeout))
+            except (OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError) as error:
                 errors.append(f"{endpoint} (attempt {attempt + 1}): {error}")
-                if attempt < retries:
-                    wait = retry_after_seconds(error.headers.get("Retry-After") if error.headers is not None else None)
-                    if wait is None:
-                        wait = min(2**attempt, 4)
-                    if deadline is not None:
-                        wait = max(min(wait, deadline - time.monotonic()), 0)
-                    time.sleep(wait)
-            except (URLError, TimeoutError, json.JSONDecodeError, http.client.RemoteDisconnected) as error:
-                errors.append(f"{endpoint} (attempt {attempt + 1}): {error}")
-                if attempt < retries:
-                    time.sleep(min(2**attempt, 4))
+                if attempt == retries:
+                    continue
+                wait = retry_after_seconds(error.headers.get("Retry-After")) if isinstance(error, HTTPError) and error.headers else None
+                if wait is None:
+                    wait = min(2**attempt, 4)
+                if deadline is not None and wait >= deadline - time.monotonic():
+                    raise TimeoutError("重试等待将超出总时限（--deadline）") from error
+                if wait > MAX_RETRY_AFTER_SECONDS:
+                    if index + 1 < len(endpoints):
+                        break
+                    wait = min(2**attempt, 4)
+                time.sleep(wait)
     raise RuntimeError("All Overpass requests failed:\n" + "\n".join(errors))
 
 
@@ -225,19 +344,29 @@ def read_cached_response(cache_dir: Path, key: str, max_age: float | None = None
         return None
     if max_age is not None and time.time() - path.stat().st_mtime >= max_age:
         return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        return checked_response(json.loads(path.read_text(encoding="utf-8")))
+    except (json.JSONDecodeError, UnicodeDecodeError, http.client.HTTPException):
+        return None
 
 
 def write_cached_response(cache_dir: Path, key: str, response: dict[str, Any]) -> None:
     """先写临时文件再原子替换，避免中断留下半截缓存。"""
     cache_dir.mkdir(parents=True, exist_ok=True)
-    temporary = cache_dir / f"{key}.json.tmp"
-    temporary.write_text(json.dumps(response, ensure_ascii=False), encoding="utf-8")
-    os.replace(temporary, cache_dir / f"{key}.json")
+    temporary = cache_dir / f"{key}.{uuid.uuid4().hex}.tmp"
+    try:
+        temporary.write_text(json.dumps(response, ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, cache_dir / f"{key}.json")
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def collect_tile_responses(endpoints: Iterable[str], tiles: list[list[float]], timeout: int, retries: int, snapshot_date: str | None, deadline: float | None, jobs: int, cache_dir: Path | None, refresh_cache: bool, show_progress: bool, on_progress: Callable[[str], None] | None = None) -> list[dict[str, Any]]:
     """按分块收集 Overpass 响应，支持缓存命中与并行执行。"""
+    endpoints = tuple(endpoints)
+    if not endpoints:
+        raise ValueError("At least one Overpass endpoint is required.")
+
     def process(item: tuple[int, list[float]]) -> dict[str, Any]:
         """处理单个分块：输出进度、读取缓存、必要时请求并写回缓存。"""
         index, tile = item
@@ -275,35 +404,286 @@ def fetch_and_convert(*, bbox: list[float], snapshot_date: str | None, clip_geom
 
 def polygon_from_ring(coordinates: list[dict[str, float]]) -> Polygon | None:
     points = [(point["lon"], point["lat"]) for point in coordinates]
-    if len(points) < 3:
+    if len(points) < 4 or points[0] != points[-1]:
         return None
     polygon = Polygon(points)
     return polygon if polygon.is_valid and not polygon.is_empty else None
 
 
+Point = tuple[float, float]
+RingPath = tuple[Point, ...]
+MAX_RING_SEARCH_STEPS = 4096
+
+
+def _components(paths: list[RingPath]) -> Iterable[list[RingPath]]:
+    """Partition by original way endpoints only, without noding interior crossings."""
+    adjacent: dict[Point, list[int]] = {}
+    for i, path in enumerate(paths):
+        for endpoint in (path[0], path[-1]):
+            adjacent.setdefault(endpoint, []).append(i)
+    for start in list(adjacent):
+        if start not in adjacent:
+            continue
+        pending = [start]
+        indices: set[int] = set()
+        while pending:
+            for i in adjacent.pop(pending.pop(), []):
+                if i not in indices:
+                    indices.add(i)
+                    pending.extend((paths[i][0], paths[i][-1]))
+        yield [paths[i] for i in indices]
+
+
+def _planar_rings(paths: list[RingPath]) -> list[Polygon] | None:
+    """Trace faces keeping the interior to the left. Shared edges count twice."""
+    counts = Counter(min(path, path[::-1]) for path in paths)
+    directed = [edge for path in counts for edge in (path, path[::-1])]
+    outgoing: dict[Point, list[int]] = {}
+    angles = []
+    for i, edge in enumerate(directed):
+        (x, y), (a, b) = edge[:2]
+        angles.append(math.atan2(b - y, a - x))
+        outgoing.setdefault(edge[0], []).append(i)
+
+    # i ^ 1 reverses a directed path. Take the clockwise neighbor of the
+    # reverse, never a U-turn. Tied tangents need explicit endpoint pairing.
+    successor = [0] * len(directed)
+    for edges in outgoing.values():
+        edges.sort(key=angles.__getitem__)
+        for j, edge_id in enumerate(edges):
+            previous = edges[j - 1]
+            if angles[previous] == angles[edge_id]:
+                return None
+            successor[edge_id ^ 1] = previous
+
+    owner = [-1] * len(directed)
+    faces: list[list[int]] = []
+    polygons = []
+    exterior = []
+    for start in range(len(directed)):
+        if owner[start] != -1:
+            continue
+        current = start
+        boundary: list[int] = []
+        coords: list[Point] = []
+        while owner[current] == -1:
+            owner[current] = len(faces)
+            boundary.append(current)
+            coords.extend(directed[current][:-1])
+            current = successor[current]
+        if len(coords) < 3:
+            return None
+        polygon = Polygon(coords)
+        if not polygon.exterior.is_ccw:
+            exterior.append(len(faces))
+        faces.append(boundary)
+        polygons.append(polygon)
+    if len(exterior) != 1:
+        return None
+
+    # Across a single way exactly one face belongs to this role. Across a
+    # duplicated way both do. Starting outside removes the arbitrary pairing
+    # of two rings that touch at more than one vertex.
+    multiplicity = list(counts.values())
+    selected = {exterior[0]: 0}
+    while exterior:
+        face = exterior.pop()
+        for edge_id in faces[face]:
+            other = owner[edge_id ^ 1]
+            value = multiplicity[edge_id // 2] - selected[face]
+            if value not in (0, 1) or selected.get(other, value) != value:
+                return None
+            if other not in selected:
+                selected[other] = value
+                exterior.append(other)
+    rings = [polygon for i, polygon in enumerate(polygons) if selected.get(i)]
+    if len(selected) != len(faces) or not rings or any(r.is_empty or not r.is_valid for r in rings):
+        return None
+    return rings
+
+
+class _SearchLimit(Exception):
+    """The relation could not be resolved within its shared search budget."""
+
+
+def _step(budget: Iterator[int]) -> None:
+    if next(budget, None) is None:
+        raise _SearchLimit
+
+
+def _pairings(paths: list[RingPath], budget: Iterator[int]) -> Iterable[list[Polygon]]:
+    """Bounded fallback for coincident tangents. Only whole paths can be paired."""
+    adjacent: dict[Point, set[int]] = {}
+    for i, path in enumerate(paths):
+        for endpoint in (path[0], path[-1]):
+            adjacent.setdefault(endpoint, set()).add(i)
+    # Sibling alternatives share the remaining-edge set until actually explored.
+    pending: list[tuple[set[int], int | None, RingPath, list[Polygon]]] = [(set(range(len(paths))), None, (), [])]
+    while pending:
+        _step(budget)
+        unused, taken, chain, rings = pending.pop()
+        if taken is not None:
+            unused = unused - {taken}
+        if not unused:
+            if not chain:
+                yield rings
+            continue
+        if not chain:
+            first = next(iter(unused))
+            pending.append((unused, first, paths[first], rings))
+            continue
+        options = {}
+        directions: Counter[Point] = Counter()
+        neighbors = adjacent[chain[-1]] & unused
+        for i in neighbors:
+            _step(budget)
+            path = paths[i]
+            if path[0] != chain[-1]:
+                path = path[::-1]
+            options[path] = i
+            directions[path[1]] += 1
+        forced = next((p for p, n in directions.items() if 2 * n > len(neighbors)), None)
+        for continuation, i in options.items():
+            if forced is not None and continuation[1] != forced:
+                continue
+            joined = chain + continuation[1:]
+            if joined[0] == joined[-1]:
+                ring = Polygon(joined)
+                if ring.is_valid and not ring.is_empty and not any(ring.overlaps(r) or ring.equals(r) for r in rings):
+                    pending.append((unused, i, (), [*rings, ring]))
+            elif LineString(joined).is_simple:
+                pending.append((unused, i, joined, rings))
+
+
+def _assemble_rings(labeled: list[tuple[bool, Polygon]]) -> Any | None:
+    """Validate all components together. The smallest containing ring must have the opposite role."""
+    polygons = [ring for _, ring in labeled]
+    tree = STRtree(polygons)
+    children: dict[int, list[Polygon]] = {}
+    for i, (inner, ring) in enumerate(labeled):
+        parent = None
+        for j in tree.query(ring, predicate="intersects"):
+            if j == i:
+                continue
+            other = polygons[j]
+            if other.touches(ring):
+                continue
+            if other.covers(ring):
+                if ring.equals(other):
+                    return None
+                if parent is None or other.area < polygons[parent].area:
+                    parent = j
+            elif not ring.covers(other):
+                return None
+        if parent is None:
+            if inner:
+                return None
+        elif inner == labeled[parent][0]:
+            return None
+        elif inner:
+            children.setdefault(parent, []).append(ring)
+    parts = [ring.difference(unary_union(children[i])) if i in children else ring
+             for i, (inner, ring) in enumerate(labeled) if not inner]
+    geometry = unary_union(parts)
+    return geometry if not geometry.is_empty and geometry.is_valid else None
+
+
+def _resolve_rings(fixed: list[tuple[bool, Polygon]], groups: list[tuple[bool, list[RingPath]]]) -> Any | None:
+    if any(r.is_empty or not r.is_valid for _, r in fixed):
+        return None
+    if not groups:
+        return _assemble_rings(fixed)
+    primary = list(fixed)
+    planar = []
+    ambiguous = []
+    for inner, paths in groups:
+        degree = Counter(p for path in paths for p in (path[0], path[-1]))
+        if any(n % 2 for n in degree.values()):
+            return None
+        rings = _planar_rings(paths)
+        if rings is None:
+            ambiguous.append((inner, paths))
+        else:
+            planar.append((inner, paths))
+            primary.extend((inner, r) for r in rings)
+    if not ambiguous:
+        result = _assemble_rings(primary)
+        if result is not None:
+            return result
+
+    # Keep planar choices only while they admit a globally valid result.
+    # Reuse both the earlier options and the remaining budget when unlocking them.
+    budget = iter(range(MAX_RING_SEARCH_STEPS))
+    result = None
+    try:
+        choices = []
+        roles = []
+        for base, additional in ((primary, ambiguous), (fixed, planar)):
+            if not additional:
+                continue
+            for inner, paths in additional:
+                options = list(_pairings(paths, budget))
+                if not options:
+                    return None
+                choices.append(options)
+                roles.append(inner)
+            for combination in product(*choices):
+                _step(budget)
+                labeled = list(base)
+                for inner, rings in zip(roles, combination):
+                    labeled.extend((inner, r) for r in rings)
+                candidate = _assemble_rings(labeled)
+                if candidate is None:
+                    continue
+                if result is not None and not result.equals(candidate):
+                    return None
+                result = candidate
+            if result is not None:
+                break
+    except _SearchLimit:
+        return None
+    return result
+
+
 def relation_geometry(element: dict[str, Any]) -> Any | None:
-    """把 relation 的 outer/inner 成员线拼接为带孔洞的几何，无法闭合时返回 None。"""
+    """拼接完整的内外环，仅从包含庭院的外环扣除庭院，保留其中的岛屿。"""
     outer_lines: list[LineString] = []
     inner_lines: list[LineString] = []
-    for member in element.get("members", []):
-        points = [(point["lon"], point["lat"]) for point in member.get("geometry", [])]
-        if len(points) < 2:
+    for member in element.get("members") or []:
+        role = member.get("role")
+        if member.get("type") != "way" and role not in ("outer", "inner"):
             continue
-        (inner_lines if member.get("role") == "inner" else outer_lines).append(LineString(points))
-    outer_polygons = list(polygonize(outer_lines))
-    if not outer_polygons:
-        return None
-    geometry = unary_union(outer_polygons)
-    inner_polygons = list(polygonize(inner_lines))
-    if inner_polygons:
-        geometry = geometry.difference(unary_union(inner_polygons))
-    return geometry if not geometry.is_empty and geometry.is_valid else None
+        points = [(point["lon"], point["lat"]) for point in member.get("geometry") or []]
+        if len(points) < 2:
+            return None
+        line = LineString(points)
+        if not line.is_valid:
+            return None
+        (inner_lines if role == "inner" else outer_lines).append(line)
+
+    fixed: list[tuple[bool, Polygon]] = []
+    groups: list[tuple[bool, list[RingPath]]] = []
+    for inner, lines in ((False, outer_lines), (True, inner_lines)):
+        fixed.extend((inner, Polygon(line.coords)) for line in lines if line.is_closed)
+        fragments = [line for line in lines if not line.is_closed]
+        if not fragments:
+            continue
+        merged = linemerge(fragments)
+        chains = [merged] if merged.geom_type == "LineString" else list(merged.geoms)
+        branches = []
+        for chain in chains:
+            if chain.is_closed:
+                fixed.append((inner, Polygon(chain.coords)))
+            else:
+                branches.append(tuple(chain.coords))
+        groups.extend((inner, paths) for paths in _components(branches))
+    return _resolve_rings(fixed, groups)
 
 
 def element_geometry_with_reason(element: dict[str, Any]) -> tuple[Any | None, str | None]:
     """返回要素几何及其失败原因；成功时原因为 None。"""
     if element.get("type") == "way":
-        geometry = polygon_from_ring(element.get("geometry", []))
+        geometry = polygon_from_ring(element.get("geometry") or [])
         return (geometry, None) if geometry is not None else (None, "invalid_geometry")
     if element.get("type") == "relation":
         geometry = relation_geometry(element)
@@ -311,44 +691,37 @@ def element_geometry_with_reason(element: dict[str, Any]) -> tuple[Any | None, s
     return None, "unsupported_element"
 
 
-def element_geometry(element: dict[str, Any]) -> Any | None:
-    """只返回要素几何，保留原有调用方式。"""
-    return element_geometry_with_reason(element)[0]
+def polygonal_part(geometry: Any) -> Any | None:
+    """Retain polygonal intersections even when the clip also touches an edge."""
+    if geometry.is_empty:
+        return None
+    if geometry.geom_type in {"Polygon", "MultiPolygon"} and geometry.is_valid:
+        return geometry
+    if geometry.geom_type in {"GeometryCollection", "MultiPolygon"}:
+        parts = [part for child in geometry.geoms if (part := polygonal_part(child)) is not None]
+        if parts:
+            return unary_union(parts)
+    return None
 
 
 def convert_to_geojson(source: Iterable[dict[str, Any]], bbox: list[float], snapshot_date: str | None, clip_geometry: Any | None, building_values: set[str] | None = None) -> dict[str, Any]:
     """把 Overpass 元素转换为 GeoJSON，并在元数据中记录丢弃诊断。"""
-    elements = list(source)
-    # 只对实际保留的 relation 去重，避免筛选或裁剪导致成员建筑丢失。
     member_way_refs: set[int] = set()
-    for element in elements:
-        if element.get("type") != "relation" or (building_values and element.get("tags", {}).get("building") not in building_values):
-            continue
-        geometry = relation_geometry(element)
-        if geometry is None:
-            continue
-        if clip_geometry is not None:
-            geometry = geometry.intersection(clip_geometry)
-        if geometry.is_empty or geometry.geom_type not in {"Polygon", "MultiPolygon"}:
-            continue
-        member_way_refs.update(member["ref"] for member in element.get("members", []) if member.get("type") == "way" and isinstance(member.get("ref"), int))
     diagnostics = {key: 0 for key in DIAGNOSTIC_KEYS}
     features = []
     seen: set[tuple[str, int]] = set()
-    for element in elements:
+    for element in source:
         osm_type, osm_id = element.get("type"), element.get("id")
-        if osm_type not in {"way", "relation"} or not isinstance(osm_id, int):
+        if osm_type not in {"way", "relation"} or type(osm_id) is not int:
             diagnostics["unsupported_element"] += 1
             continue
         key = (osm_type, osm_id)
         if key in seen:
             continue
         seen.add(key)
-        if building_values and element.get("tags", {}).get("building") not in building_values:
+        tags = element.get("tags") or {}
+        if building_values and tags.get("building") not in building_values:
             diagnostics["filtered_elements"] += 1
-            continue
-        if osm_type == "way" and osm_id in member_way_refs:
-            diagnostics["duplicate_member_way"] += 1
             continue
         geometry, reason = element_geometry_with_reason(element)
         if geometry is None:
@@ -359,11 +732,22 @@ def convert_to_geojson(source: Iterable[dict[str, Any]], bbox: list[float], snap
             geometry = geometry.intersection(clip_geometry)
             if geometry.is_empty:
                 continue
-        if geometry.geom_type not in {"Polygon", "MultiPolygon"}:
+        geometry = polygonal_part(geometry)
+        if geometry is None:
             diagnostics["non_polygon"] += 1
             continue
-        properties = {"osm_type": osm_type, "osm_id": osm_id, **element.get("tags", {})}
+        if osm_type == "relation":
+            member_way_refs.update(
+                member["ref"] for member in element.get("members") or []
+                if member.get("type") == "way" and member.get("role") != "inner" and type(member.get("ref")) is int
+            )
+        properties = {**tags, "osm_type": osm_type, "osm_id": osm_id}
         features.append({"type": "Feature", "properties": properties, "geometry": mapping(geometry)})
+    # Only retained relations suppress member ways, regardless of input order.
+    if member_way_refs:
+        retained = [feature for feature in features if feature["properties"]["osm_type"] != "way" or feature["properties"]["osm_id"] not in member_way_refs]
+        diagnostics["duplicate_member_way"] = len(features) - len(retained)
+        features = retained
     note = "Contains OSM building ways and multipolygon relations."
     if clip_geometry is not None:
         note += " Features are clipped to the supplied study-area shapefile."
@@ -399,7 +783,12 @@ def shapefile_fields(features: list[dict[str, Any]]) -> list[tuple[str, str, str
         elif values and all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in values):
             definitions.append((name, field_name, "F", 18, 6))
         else:
-            definitions.append((name, field_name, "C", 254, 0))
+            width = max((len(str(value).encode("utf-8")) for value in values), default=1)
+            definitions.append((name, field_name, "C", min(254, max(1, width)), 0))
+    if 1 + sum(field[3] for field in definitions) > 65535:
+        raise ValueError("DBF record exceeds 65535 bytes. Use GeoJSON or GeoPackage.")
+    if 33 + 32 * len(definitions) > 65535:
+        raise ValueError("Too many fields for a DBF header. Use GeoJSON or GeoPackage.")
     return definitions
 
 
@@ -421,9 +810,11 @@ def write_shapefile(path: Path, data: dict[str, Any]) -> None:
         for feature in features:
             writer.shape(feature["geometry"])
             record = []
-            for original, _field_name, field_type, _size, _decimal in fields:
+            for original, _field_name, field_type, size, _decimal in fields:
                 value = feature["properties"].get(original)
-                record.append(str(value) if value is not None and field_type == "C" else value)
+                if field_type == "C":
+                    value = "" if value is None else str(value).encode("utf-8")[:size].decode("utf-8", errors="ignore")
+                record.append(value)
             writer.record(*record)
     path.with_suffix(".prj").write_text(CRS.from_epsg(4326).to_wkt(), encoding="utf-8")
     path.with_suffix(".cpg").write_text("UTF-8\n", encoding="ascii")
@@ -432,37 +823,65 @@ def write_shapefile(path: Path, data: dict[str, Any]) -> None:
     path.with_suffix(".fields.json").write_text(json.dumps(field_mapping, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def geopackage_schema(features: list[dict[str, Any]]) -> dict[str, Any]:
+def geopackage_columns(features: list[dict[str, Any]]) -> dict[str, str]:
+    """Map original keys to unique columns without taking another tag's name."""
+    names = sorted({key for feature in features for key in feature["properties"]})
+    reserved = {key.casefold() for key in names}
+    used = {"fid", "geom"}
+    columns = {}
+    for name in names:
+        column = name
+        suffix = 0
+        while column.casefold() in used or (suffix and column.casefold() in reserved):
+            suffix += 1
+            column = f"{name}_{suffix}"
+        used.add(column.casefold())
+        columns[name] = column
+    return columns
+
+
+def geopackage_schema(features: list[dict[str, Any]], columns: dict[str, str] | None = None) -> dict[str, Any]:
     """按属性并集推导 GeoPackage schema，几何类型固定为 MultiPolygon。"""
-    property_names = sorted({name for feature in features for name in feature["properties"]})
     properties = {}
-    for name in property_names:
+    for name, column in (columns or geopackage_columns(features)).items():
         values = [feature["properties"].get(name) for feature in features if feature["properties"].get(name) is not None]
-        if values and all(isinstance(value, bool) for value in values):
-            properties[name] = "int"
-        elif values and all(isinstance(value, int) and not isinstance(value, bool) for value in values):
-            properties[name] = "int"
+        if values and all(type(value) is int for value in values):
+            properties[column] = "int" if all(-2**63 <= value < 2**63 for value in values) else "str"
+        elif values and all(isinstance(value, bool) for value in values):
+            properties[column] = "int"
         elif values and all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in values):
-            properties[name] = "float"
+            # A mixed numeric column must not round large OSM integers to binary64.
+            properties[column] = "str" if any(type(value) is int and abs(value) > 2**53 for value in values) else "float"
         else:
-            properties[name] = "str"
+            properties[column] = "str"
     return {"geometry": "MultiPolygon", "properties": properties}
 
 
 def write_geopackage(path: Path, data: dict[str, Any]) -> None:
     """把要素写入 GeoPackage，并生成与 SHP 侧车一致的元数据文件。"""
     if fiona is None:
-        raise ValueError('Writing GeoPackage requires fiona. Install it with pip install "osm-building-downloader[gpkg]".')
+        raise ValueError(FIONA_REQUIRED)
     path.parent.mkdir(parents=True, exist_ok=True)
     features = data["features"]
-    schema = geopackage_schema(features)
+    columns = geopackage_columns(features)
+    schema = geopackage_schema(features, columns)
     try:
         with fiona.open(path, "w", driver="GPKG", schema=schema, crs="EPSG:4326", layer="buildings") as sink:
             for feature in features:
                 geometry = shape(feature["geometry"])
                 if geometry.geom_type == "Polygon":
                     geometry = MultiPolygon([geometry])
-                properties = {name: feature["properties"].get(name) for name in schema["properties"]}
+                properties = {}
+                for name, column in columns.items():
+                    value = feature["properties"].get(name)
+                    field_type = schema["properties"][column]
+                    if value is not None and field_type == "str":
+                        value = str(value)
+                    elif value is not None and field_type == "float":
+                        value = float(value)
+                    elif field_type == "int" and isinstance(value, bool):
+                        value = int(value)
+                    properties[column] = value
                 sink.write({"geometry": mapping(geometry), "properties": properties})
     except fiona.errors.CRSError as error:
         raise ValueError("GeoPackage CRS error; check PROJ_DATA/PROJ_LIB for a conflicting PROJ installation: " + str(error)) from error
@@ -486,6 +905,13 @@ def write_output(path: Path, data: dict[str, Any]) -> str:
 def main() -> int:
     args = parse_args()
     try:
+        suffix = args.output.suffix.lower()
+        if suffix not in {".geojson", ".json", ".shp", ".gpkg"} or args.output.is_dir():
+            raise ValueError("--output must be a .geojson, .json, .shp, or .gpkg file.")
+        if suffix == ".gpkg" and fiona is None:
+            raise ValueError(FIONA_REQUIRED)
+        if args.timeout <= 0:
+            raise ValueError("--timeout must be positive.")
         clip_geometry = load_study_area(args.shp, args.shp_crs) if args.shp else None
         if clip_geometry is not None:
             west, south, east, north = clip_geometry.bounds
@@ -520,15 +946,15 @@ def main() -> int:
             building_values=building_values,
             show_progress=show_progress,
         )
-    except (ValueError, RuntimeError, HTTPError, URLError, TimeoutError) as error:
+    except (ValueError, RuntimeError, OSError) as error:
         print(f"Download failed: {error}", file=sys.stderr)
         return 1
-    if args.save_raw:
-        args.save_raw.parent.mkdir(parents=True, exist_ok=True)
-        args.save_raw.write_text(json.dumps({"responses": raw_responses}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     try:
+        if args.save_raw:
+            args.save_raw.parent.mkdir(parents=True, exist_ok=True)
+            args.save_raw.write_text(json.dumps({"responses": raw_responses}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         output_format = write_output(args.output, geojson)
-    except (OSError, ValueError, shapefile.ShapefileException) as error:
+    except OUTPUT_ERRORS as error:
         print(f"Output failed: {error}", file=sys.stderr)
         return 1
     diagnostics = geojson["metadata"]["diagnostics"]

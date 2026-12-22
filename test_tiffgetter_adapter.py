@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest import mock
 
 import tiffgetter_adapter as adapter
+from test_download_buildings import write_invalid_study_area
 
 DIAGNOSTICS = {
     "invalid_geometry": 0,
@@ -73,6 +74,123 @@ def valid_request(root: str, request_id: str = "demo-1") -> dict:
 
 
 class TiffGetterAdapterTests(unittest.TestCase):
+    def test_strict_integer_options(self):
+        with self.assertRaises(ValueError):
+            adapter.parse_request({**valid_request("out"), "options": None})
+        for field in ("jobs", "max_tiles", "timeout", "deadline", "retries"):
+            for value in (True, 1.0, "1", None):
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    adapter.parse_request({**valid_request("out"), "options": {field: value}})
+
+    def test_finite_numbers_endpoints_and_boolean_options(self):
+        for value in (False, "0", float("nan"), float("inf"), -float("inf"), 10**400):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                adapter.parse_request({**valid_request("out"), "options": {"tile_size": value}})
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                adapter.parse_request({**valid_request("out"), "aoi": {"mode": "bbox", "bbox": [value, 0, 1, 1]}})
+        for endpoints in (["a", ""], ["  "], [42], [None], "a"):
+            with self.assertRaises(ValueError):
+                adapter.parse_request({**valid_request("out"), "options": {"endpoints": endpoints}})
+        for flag in (0, 1, "true", None):
+            with self.assertRaises(ValueError):
+                adapter.parse_request({**valid_request("out"), "options": {"refresh_cache": flag}})
+        config = adapter.parse_request({**valid_request("out"), "options": {"refresh_cache": True, "tile_size": 0, "endpoints": [" https://a.example/api "]}})
+        self.assertIs(config["refresh_cache"], True)
+        self.assertEqual(config["endpoints"], ("https://a.example/api",))
+
+    def test_invalid_endpoint_urls_rejected_before_running(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(adapter, "run_request") as run:
+            root = Path(directory)
+            request, result = root / "request.json", root / "result.json"
+            payload = valid_request(str(root / "out"))
+            for url in ("not-a-url", "ftp://host", "http:///api", "https://:80", "https://a:bad", "http://a:70000", "http://[bad", "http://bad host"):
+                with self.subTest(url=url):
+                    payload["options"] = {"endpoints": ["https://valid.example", url]}
+                    request.write_text(json.dumps(payload), encoding="utf-8")
+                    self.assertEqual(adapter.main(["--request", str(request), "--result", str(result)]), 2)
+                    self.assertEqual(json.loads(result.read_text())["exit_code"], 2)
+            run.assert_not_called()
+            payload["options"] = {"endpoints": []}
+            self.assertEqual(adapter.parse_request(payload)["endpoints"], adapter.downloader.DEFAULT_ENDPOINTS)
+            payload["options"] = {"endpoints": ["http://[::1]:8080/api"]}
+            self.assertEqual(adapter.parse_request(payload)["endpoints"], ("http://[::1]:8080/api",))
+
+    def test_endpoint_controls_and_empty_labels_return_2_before_network(self):
+        invalid = ["http://a..b/api", "http://./api", "http://../api", "https://.host/api", "https://a../api"]
+        for code in (*range(32), 127):
+            control = chr(code)
+            invalid.extend([control + "http://a/api", "http://a/ap" + control + "i", "http://a/api" + control])
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(adapter.downloader, "fetch_and_convert") as fetch:
+            root = Path(directory)
+            request, result = root / "request.json", root / "result.json"
+            payload = valid_request(str(root / "out"))
+            for url in invalid:
+                with self.subTest(url=url):
+                    payload["options"] = {"endpoints": [url]}
+                    request.write_text(json.dumps(payload), encoding="utf-8")
+                    self.assertEqual(adapter.main(["--request", str(request), "--result", str(result)]), 2)
+                    self.assertEqual(json.loads(result.read_text())["exit_code"], 2)
+            fetch.assert_not_called()
+
+    def test_c1_controls_rejected_before_stripping_and_network(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(adapter.downloader, "fetch_and_convert") as fetch:
+            root = Path(directory)
+            request, result = root / "request.json", root / "result.json"
+            payload = valid_request(str(root / "out"))
+            for code in range(0x80, 0xA0):
+                url = "https://example.org/api" + chr(code)
+                with self.subTest(code=code):
+                    payload["options"] = {"endpoints": [url]}
+                    request.write_text(json.dumps(payload), encoding="utf-8")
+                    self.assertEqual(adapter.main(["--request", str(request), "--result", str(result)]), 2)
+                    self.assertEqual(json.loads(result.read_text())["exit_code"], 2)
+            fetch.assert_not_called()
+
+    def test_valid_local_ip_and_rooted_endpoint_names(self):
+        urls = ["http://localhost/api", "http://127.0.0.1:8080", "https://[::1]:443/api", "https://host.example./api"]
+        config = adapter.parse_request({**valid_request("out"), "options": {"endpoints": urls}})
+        self.assertEqual(config["endpoints"], tuple(urls))
+
+    def test_invalid_shp_writes_failure_result(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(adapter, "run_request") as run:
+            root = Path(directory)
+            path, request, result = root / "bowtie.shp", root / "request.json", root / "result.json"
+            write_invalid_study_area(path)
+            payload = valid_request(str(root / "out"))
+            payload["aoi"] = {"mode": "shp", "path": str(path)}
+            request.write_text(json.dumps(payload), encoding="utf-8")
+            self.assertEqual(adapter.main(["--request", str(request), "--result", str(result)]), 2)
+            record = json.loads(result.read_text())
+            self.assertEqual((record["status"], record["exit_code"]), ("failed", 2))
+            self.assertIn(str(path), record["detail"])
+            run.assert_not_called()
+
+    def test_failure_contract_for_event_file_crs_and_tile_limit(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(adapter, "run_request") as run:
+            root = Path(directory)
+            request, result, events = root / "request.json", root / "result.json", root / "events"
+            payload = valid_request(str(root / "out"))
+            for extra, code in (({}, 4), ({"aoi": {"mode": "shp", "path": "test.shp"}}, 2), ({"options": {"max_tiles": 1}}, 2)):
+                request.write_text(json.dumps({**payload, **extra}), encoding="utf-8")
+                argv = ["--request", str(request), "--result", str(result), "--events", str(root if code == 4 else events)]
+                with self.subTest(extra=extra), mock.patch.object(adapter.downloader, "load_study_area", side_effect=RuntimeError("bad CRS")):
+                    self.assertEqual(adapter.main(argv), code)
+                    record = json.loads(result.read_text())
+                    self.assertEqual((record["status"], record["exit_code"]), ("failed", code))
+                    self.assertTrue(record["detail"])
+                    self.assertEqual(record["request_id"], payload["request_id"])
+                    if code == 2:
+                        self.assertEqual(json.loads(events.read_text().splitlines()[-1])["item"]["exit_code"], 2)
+            run.assert_not_called()
+
+    def test_events_closed_if_failure_summary_cannot_be_written(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(adapter, "EventWriter") as writer:
+            result = Path(directory) / "result.json"
+            writer.return_value.emit.side_effect = OSError("full")
+            self.assertEqual(adapter.main(["--request", str(result), "--result", str(result)]), 4)
+            writer.return_value.close.assert_called_once()
+            self.assertEqual(json.loads(result.read_text())["detail"], "full")
+
     def test_run_request_success_writes_assets_and_events(self):
         """成功请求应写出数据、元数据，并产生 log、progress 与 run_summary 事件。"""
         with tempfile.TemporaryDirectory() as temporary_directory:
