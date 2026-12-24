@@ -978,6 +978,13 @@ def write_output(path: Path, data: dict[str, Any]) -> str:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="replace")
+            except (OSError, ValueError):
+                pass
     args = parse_args()
     try:
         protect_study_area(args.shp, args.output, args.save_raw)

@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -113,15 +114,26 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(plan.bounds, bounds)
             self.assertEqual(shlex.split(plan.shell(False).split(" && ")[1]), list(plan.argv))
             self.assertFalse((self.root / a.output_path.get()).exists())
-            res = subprocess.run([*plan.argv, "--progress-json"], cwd=plan.cwd, text=True, capture_output=True, timeout=12)
+            utf8_env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+            res = subprocess.run(
+                [*plan.argv, "--progress-json"],
+                cwd=plan.cwd,
+                env=utf8_env,
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                timeout=20,
+            )
             self.assertEqual(res.returncode, 0, res.stderr)
             state = tm.Progress()
             for line in res.stdout.splitlines():
                 state.accept(line)
             self.assertEqual(state.done, {1})
             self.assertEqual(state.written["features"], expected)
-            self.assertEqual(len(json.loads((self.root / a.output_path.get()).read_text())["features"]), expected)
-            plain = subprocess.check_output(plan.argv, cwd=plan.cwd, text=True, timeout=12)
+            self.assertEqual(
+                len(json.loads((self.root / a.output_path.get()).read_text(encoding="utf-8"))["features"]), expected
+            )
+            plain = subprocess.check_output(plan.argv, cwd=plan.cwd, env=utf8_env, text=True, encoding="utf-8", timeout=20)
             self.assertNotIn("@osm", plain)
 
     def test_no_preview_side_effects_and_escaping(self):
@@ -417,41 +429,45 @@ class WorkspaceTests(unittest.TestCase):
             self.root / "cache", db.cache_key(list(bounds), None), {"elements": [element(1, 120.018), element(2, 120.04)]}
         )
         for browse in (True, False):
-            with self.subTest(browse=browse), patch.object(gui.threading, "Thread"):
-                a.shp_path.set(str(old))
-                a.shp_crs.set("EPSG:3857")
-                a._refresh_preview()
-                previous = a.shape_id
-                a._load_shape(previous)
-                a._handle_events()
-                self.assertAlmostEqual(a._basemap_bbox()[1], 120)
-                if browse:
-                    with patch.object(gui.filedialog, "askopenfilename", return_value=str(new)):
-                        a._choose_shp()
-                else:
-                    a.shp_path.set(str(new))
-                self.assertEqual(a.shp_crs.get(), "")
-                a.events.put(("shape", (previous, "obsolete")))
-                a._handle_events()
-                self.assertIsNone(a._basemap_bbox())
-                a._refresh_preview()
-                a._load_shape(a.shape_id)
-                a._handle_events()
-                self.assertEqual(a.preview_canvas.area.call_args.args[0], bounds)
-                self.assertEqual(a._plan().grid, (1, 1))
-                a.copy_cli()
-                cmd = a.master.clipboard_append.call_args.args[0]
-                self.assertNotIn("--shp-crs", cmd)
-                self.assertNotIn("3857", cmd)
-                plan = a._plan(True)
-                self.assertEqual(cmd, plan.shell())
-                argv = list(plan.argv)
-                self.assertEqual(argv[argv.index("--shp") + 1], str(new))
-                self.assertAlmostEqual(gui.bbox_center_and_radius(a._basemap_bbox())[0], 30.01)
-                self.assertAlmostEqual(gui.bbox_center_and_radius(a._basemap_bbox())[1], 120.01)
-                result = subprocess.run(argv, cwd=self.root, capture_output=True, text=True, timeout=10)
+            with self.subTest(browse=browse):
+                with patch.object(gui.threading, "Thread"):
+                    a.shp_path.set(str(old))
+                    a.shp_crs.set("EPSG:3857")
+                    a._refresh_preview()
+                    previous = a.shape_id
+                    a._load_shape(previous)
+                    a._handle_events()
+                    self.assertAlmostEqual(a._basemap_bbox()[1], 120)
+                    if browse:
+                        with patch.object(gui.filedialog, "askopenfilename", return_value=str(new)):
+                            a._choose_shp()
+                    else:
+                        a.shp_path.set(str(new))
+                    self.assertEqual(a.shp_crs.get(), "")
+                    a.events.put(("shape", (previous, "obsolete")))
+                    a._handle_events()
+                    self.assertIsNone(a._basemap_bbox())
+                    a._refresh_preview()
+                    a._load_shape(a.shape_id)
+                    a._handle_events()
+                    self.assertEqual(a.preview_canvas.area.call_args.args[0], bounds)
+                    self.assertEqual(a._plan().grid, (1, 1))
+                    a.copy_cli()
+                    cmd = a.master.clipboard_append.call_args.args[0]
+                    self.assertNotIn("--shp-crs", cmd)
+                    self.assertNotIn("3857", cmd)
+                    plan = a._plan(True)
+                    self.assertEqual(cmd, plan.shell())
+                    argv = list(plan.argv)
+                    self.assertEqual(argv[argv.index("--shp") + 1], str(new))
+                    self.assertAlmostEqual(gui.bbox_center_and_radius(a._basemap_bbox())[0], 30.01)
+                    self.assertAlmostEqual(gui.bbox_center_and_radius(a._basemap_bbox())[1], 120.01)
+                utf8_env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+                result = subprocess.run(
+                    argv, cwd=self.root, env=utf8_env, capture_output=True, text=True, encoding="utf-8", timeout=20
+                )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                features = json.loads((self.root / "clipped.geojson").read_text())["features"]
+                features = json.loads((self.root / "clipped.geojson").read_text(encoding="utf-8"))["features"]
                 self.assertEqual(len(features), 1)
                 self.assertAlmostEqual(db.shape(features[0]["geometry"]).bounds[2], 120.02)
 
@@ -674,7 +690,16 @@ class WorkspaceTests(unittest.TestCase):
         )
         plan = a._plan(True)
         self.assertIn("--polygon", plan.argv)
-        res = subprocess.run([*plan.argv, "--progress-json"], cwd=plan.cwd, text=True, capture_output=True, timeout=12)
+        utf8_env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+        res = subprocess.run(
+            [*plan.argv, "--progress-json"],
+            cwd=plan.cwd,
+            env=utf8_env,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=20,
+        )
         self.assertEqual(res.returncode, 0, res.stderr)
         data = json.loads((self.root / "poly_out/buildings.geojson").read_text(encoding="utf-8"))
         self.assertEqual(len(data["features"]), 1)

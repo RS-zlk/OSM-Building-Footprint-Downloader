@@ -19,13 +19,15 @@ from shapely.geometry import shape as shapely_shape
 import download_buildings as db
 from task_model import parse_box, polygon_wkt
 
-Image: Any
-ImageTk: Any
+Image: Any = None
+ImageTk: Any = None
 try:
-    from PIL import Image, ImageTk
+    from PIL import Image as _PILImage, ImageTk as _PILImageTk
 except ImportError:
-    Image = None
-    ImageTk = None
+    pass
+else:
+    Image = _PILImage
+    ImageTk = _PILImageTk
 
 LIMIT = 85.0511287798066
 USER_AGENT = "OSM-Building-Footprint-Downloader/2.2 (+https://github.com/RS-zlk/OSM-Building-Footprint-Downloader)"
