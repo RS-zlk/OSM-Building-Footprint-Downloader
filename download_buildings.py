@@ -15,6 +15,7 @@ import ssl
 import struct
 import sys
 import time
+import threading
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
@@ -35,7 +36,7 @@ if _PROJ_DATA.is_dir():
 
 import shapefile  # noqa: E402
 from pyproj import CRS, Transformer, datadir  # noqa: E402
-from shapely import STRtree, transform  # noqa: E402
+from shapely import STRtree, transform, wkt as shapely_wkt  # noqa: E402
 from shapely.errors import ShapelyError  # noqa: E402
 from shapely.geometry import LineString, MultiPolygon, Polygon, mapping, shape  # noqa: E402
 from shapely.ops import linemerge, unary_union  # noqa: E402
@@ -79,6 +80,7 @@ def parse_args() -> argparse.Namespace:
     extent = parser.add_mutually_exclusive_group(required=True)
     extent.add_argument("--bbox", nargs=4, type=float, metavar=("SOUTH", "WEST", "NORTH", "EAST"), help="WGS84 extent, ordered south west north east.")
     extent.add_argument("--shp", type=Path, help="Study-area ESRI Shapefile. Its geometry is used to clip results.")
+    extent.add_argument("--polygon", help="Study-area WGS84 Polygon/MultiPolygon in WKT. Its geometry is used to clip results.")
     parser.add_argument("--output", type=Path, required=True, help="Destination .geojson, .json, .shp, or .gpkg path.")
     parser.add_argument("--building-values", help="逗号分隔的 building 取值；留空表示全部。")
     parser.add_argument("--cache-dir", type=Path, help="分块响应缓存目录，用于断点续跑。")
@@ -92,6 +94,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tile-size", type=float, default=0.05, help="Maximum tile width/height in degrees; use 0 to disable splitting (default: 0.05).")
     parser.add_argument("--max-tiles", type=int, default=2_000, help="Safety limit for generated query tiles (default: 2000).")
     parser.add_argument("--shp-crs", help="Override the input SHP CRS, e.g. EPSG:3857. Otherwise its .prj file is required.")
+    parser.add_argument("--progress-json", action="store_true", help="Emit JSON events prefixed with @osm on stdout.")
     parser.add_argument("--save-raw", type=Path, help="Optional path to save raw Overpass responses as JSON.")
     return parser.parse_args()
 
@@ -155,14 +158,33 @@ def load_study_area(path: Path, crs_override: str | None) -> Any:
     return area
 
 
-def split_bbox(bbox: list[float], tile_size: float, max_tiles: int) -> list[list[float]]:
+def load_polygon_wkt(text: str) -> Any:
+    """Parse and validate an inline WGS84 Polygon or MultiPolygon WKT string."""
+    raw = text.strip()
+    if not raw:
+        raise ValueError("Invalid --polygon: WKT string is empty.")
+    try:
+        geometry = shapely_wkt.loads(raw)
+    except ShapelyError as error:
+        raise ValueError(f"Invalid --polygon WKT: {error}") from error
+    if geometry.is_empty or geometry.geom_type not in {"Polygon", "MultiPolygon"}:
+        raise ValueError("--polygon must be a non-empty Polygon or MultiPolygon WKT.")
+    if not geometry.is_valid:
+        raise ValueError("--polygon geometry is invalid (e.g. self-intersecting). Please redraw without crossing edges.")
+    west, south, east, north = geometry.bounds
+    if not all(math.isfinite(value) for value in (south, west, north, east)):
+        raise ValueError("--polygon coordinates must be finite WGS84 values.")
+    validate_bbox([south, west, north, east])
+    return geometry
+
+
+def tile_grid(bbox: list[float], tile_size: float) -> tuple[int, int]:
+    """Count rows and columns without allocating edges or tiles."""
     validate_bbox(bbox)
     if not math.isfinite(tile_size) or tile_size < 0:
         raise ValueError("--tile-size must be finite and non-negative.")
     if tile_size == 0:
-        return [bbox]
-    if max_tiles < 1:
-        raise ValueError("--max-tiles must be at least 1.")
+        return 1, 1
     south, west, north, east = bbox
 
     def count(start: float, end: float) -> int:
@@ -177,7 +199,16 @@ def split_bbox(bbox: list[float], tile_size: float, max_tiles: int) -> list[list
             return nearest
         return max(1, math.ceil(ratio))
 
-    rows, columns = count(south, north), count(west, east)
+    return count(south, north), count(west, east)
+
+
+def split_bbox(bbox: list[float], tile_size: float, max_tiles: int) -> list[list[float]]:
+    rows, columns = tile_grid(bbox, tile_size)
+    if tile_size == 0:
+        return [bbox]
+    if max_tiles < 1:
+        raise ValueError("--max-tiles must be at least 1.")
+    south, west, north, east = bbox
     if rows * columns > max_tiles:
         raise ValueError(f"Query would create {rows * columns} tiles, exceeding --max-tiles={max_tiles}. Increase --tile-size or --max-tiles.")
 
@@ -361,13 +392,13 @@ def write_cached_response(cache_dir: Path, key: str, response: dict[str, Any]) -
         temporary.unlink(missing_ok=True)
 
 
-def collect_tile_responses(endpoints: Iterable[str], tiles: list[list[float]], timeout: int, retries: int, snapshot_date: str | None, deadline: float | None, jobs: int, cache_dir: Path | None, refresh_cache: bool, show_progress: bool, on_progress: Callable[[str], None] | None = None) -> list[dict[str, Any]]:
+def collect_tile_responses(endpoints: Iterable[str], tiles: list[list[float]], timeout: int, retries: int, snapshot_date: str | None, deadline: float | None, jobs: int, cache_dir: Path | None, refresh_cache: bool, show_progress: bool, on_progress: Callable[[str], None] | None = None, on_done: Callable[[int, int], None] | None = None) -> list[dict[str, Any]]:
     """按分块收集 Overpass 响应，支持缓存命中与并行执行。"""
     endpoints = tuple(endpoints)
     if not endpoints:
         raise ValueError("At least one Overpass endpoint is required.")
 
-    def process(item: tuple[int, list[float]]) -> dict[str, Any]:
+    def fetch(item: tuple[int, list[float]]) -> dict[str, Any]:
         """处理单个分块：输出进度、读取缓存、必要时请求并写回缓存。"""
         index, tile = item
         if on_progress is not None:
@@ -385,6 +416,15 @@ def collect_tile_responses(endpoints: Iterable[str], tiles: list[list[float]], t
             write_cached_response(cache_dir, key, response)
         return response
 
+    lock = threading.Lock()
+
+    def process(item: tuple[int, list[float]]) -> dict[str, Any]:
+        response = fetch(item)
+        if on_done is not None:
+            with lock:
+                on_done(item[0], len(tiles))
+        return response
+
     items = list(enumerate(tiles, start=1))
     if jobs <= 1:
         return [process(item) for item in items]
@@ -392,10 +432,10 @@ def collect_tile_responses(endpoints: Iterable[str], tiles: list[list[float]], t
         return list(executor.map(process, items))
 
 
-def fetch_and_convert(*, bbox: list[float], snapshot_date: str | None, clip_geometry: Any | None, endpoints: Iterable[str], timeout: int, retries: int, deadline: float | None, tile_size: float, max_tiles: int, jobs: int, cache_dir: Path | None, refresh_cache: bool, building_values: set[str] | None, show_progress: bool, on_progress: Callable[[str], None] | None = None) -> tuple[dict[str, Any], list[list[float]], list[dict[str, Any]]]:
+def fetch_and_convert(*, bbox: list[float], snapshot_date: str | None, clip_geometry: Any | None, endpoints: Iterable[str], timeout: int, retries: int, deadline: float | None, tile_size: float, max_tiles: int, jobs: int, cache_dir: Path | None, refresh_cache: bool, building_values: set[str] | None, show_progress: bool, on_progress: Callable[[str], None] | None = None, on_done: Callable[[int, int], None] | None = None) -> tuple[dict[str, Any], list[list[float]], list[dict[str, Any]]]:
     """分块查询并转换为 GeoJSON，同时返回分块范围与原始响应，供命令行与适配器复用。"""
     tiles = split_bbox(bbox, tile_size, max_tiles)
-    raw_responses = collect_tile_responses(endpoints, tiles, timeout, retries, snapshot_date, deadline, jobs, cache_dir, refresh_cache, show_progress, on_progress)
+    raw_responses = collect_tile_responses(endpoints, tiles, timeout, retries, snapshot_date, deadline, jobs, cache_dir, refresh_cache, show_progress, on_progress, on_done)
     elements = [element for response in raw_responses for element in response.get("elements", [])]
     data = convert_to_geojson(elements, bbox, snapshot_date, clip_geometry, building_values=building_values)
     data["metadata"]["query_tiles"] = len(tiles)
@@ -792,6 +832,41 @@ def shapefile_fields(features: list[dict[str, Any]]) -> list[tuple[str, str, str
     return definitions
 
 
+SHP_OUTPUT_EXTENSIONS = (".shp", ".shx", ".dbf", ".prj", ".cpg", ".metadata.json", ".fields.json")
+SHP_INPUT_EXTENSIONS = SHP_OUTPUT_EXTENSIONS + (".shp.xml", ".qpj", ".sbn", ".sbx", ".qix", ".ain", ".aih", ".ixs", ".mxs", ".atx", ".fix")
+
+
+def protect_study_area(source: Path | None, output: Path, raw: Path | None = None) -> None:
+    """Protect both named and resolved SHP families, including inode aliases."""
+    if source is None:
+        return
+    sources = {source}
+    for base in (source, source.resolve()):
+        for ext in SHP_INPUT_EXTENSIONS:
+            sources.update((base.with_suffix(ext), base.with_suffix(ext.upper())))
+    targets = {output}
+    if output.suffix.lower() == ".shp":
+        targets.update(output.with_suffix(ext) for ext in SHP_OUTPUT_EXTENSIONS)
+    elif output.suffix.lower() == ".gpkg":
+        targets.add(output.with_suffix(".metadata.json"))
+        targets.update(Path(str(output) + ext) for ext in ("-journal", "-wal", "-shm"))
+    if raw is not None:
+        targets.add(raw)
+
+    def identity(path: Path) -> tuple[int, int] | None:
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return None
+        return info.st_dev, info.st_ino
+
+    names = {str(path.resolve()).casefold() for path in sources}
+    nodes = {node for path in sources if (node := identity(path)) is not None}
+    for target in targets:
+        if str(target.resolve()).casefold() in names or identity(target) in nodes:
+            raise ValueError(f"输出路径与研究区 SHP 或配套文件冲突，请更换文件名或目录：{target}")
+
+
 def write_geojson(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -905,6 +980,7 @@ def write_output(path: Path, data: dict[str, Any]) -> str:
 def main() -> int:
     args = parse_args()
     try:
+        protect_study_area(args.shp, args.output, args.save_raw)
         suffix = args.output.suffix.lower()
         if suffix not in {".geojson", ".json", ".shp", ".gpkg"} or args.output.is_dir():
             raise ValueError("--output must be a .geojson, .json, .shp, or .gpkg file.")
@@ -912,7 +988,12 @@ def main() -> int:
             raise ValueError(FIONA_REQUIRED)
         if args.timeout <= 0:
             raise ValueError("--timeout must be positive.")
-        clip_geometry = load_study_area(args.shp, args.shp_crs) if args.shp else None
+        if args.shp:
+            clip_geometry = load_study_area(args.shp, args.shp_crs)
+        elif args.polygon:
+            clip_geometry = load_polygon_wkt(args.polygon)
+        else:
+            clip_geometry = None
         if clip_geometry is not None:
             west, south, east, north = clip_geometry.bounds
             bbox = [south, west, north, east]
@@ -929,7 +1010,10 @@ def main() -> int:
         snapshot_date = parse_snapshot_date(args.date)
         deadline = time.monotonic() + args.deadline if args.deadline > 0 else None
         endpoints = tuple(args.endpoint) if args.endpoint else DEFAULT_ENDPOINTS
-        show_progress = len(split_bbox(bbox, args.tile_size, args.max_tiles)) > 1
+        def completed(index: int, total: int) -> None:
+            print("@osm " + json.dumps(dict(event="tile_done", tile=index, total=total)), flush=True)
+
+        show_progress = not args.progress_json and math.prod(tile_grid(bbox, args.tile_size)) > 1
         geojson, tiles, raw_responses = fetch_and_convert(
             bbox=bbox,
             snapshot_date=snapshot_date,
@@ -945,19 +1029,24 @@ def main() -> int:
             refresh_cache=args.refresh_cache,
             building_values=building_values,
             show_progress=show_progress,
+            on_done=completed if args.progress_json else None,
         )
     except (ValueError, RuntimeError, OSError) as error:
         print(f"Download failed: {error}", file=sys.stderr)
         return 1
     try:
         if args.save_raw:
+            protect_study_area(args.shp, args.output, args.save_raw)
             args.save_raw.parent.mkdir(parents=True, exist_ok=True)
             args.save_raw.write_text(json.dumps({"responses": raw_responses}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        protect_study_area(args.shp, args.output, args.save_raw)
         output_format = write_output(args.output, geojson)
     except OUTPUT_ERRORS as error:
         print(f"Output failed: {error}", file=sys.stderr)
         return 1
     diagnostics = geojson["metadata"]["diagnostics"]
+    if args.progress_json:
+        print("@osm " + json.dumps(dict(event="written", features=len(geojson["features"]), diagnostics=diagnostics, path=str(args.output))), flush=True)
     if any(diagnostics.values()):
         print("丢弃/过滤统计：" + ", ".join(f"{key}={value}" for key, value in diagnostics.items() if value), flush=True)
     print(f"Saved {len(geojson['features'])} building footprints as {output_format} from {len(tiles)} tile(s) to {args.output}", flush=True)

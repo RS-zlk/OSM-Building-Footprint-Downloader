@@ -1,0 +1,719 @@
+"""Offline tests of the UI/CLI boundary, including real cached subprocess runs."""
+
+import json
+import math
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+import shapefile
+import download_buildings as db
+import gui
+import map_view as mv
+import task_model as tm
+import test_gui
+
+
+class WorkspaceTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.patch = patch.object(gui, "PROJECT_DIR", self.root)
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        fixture = test_gui.GuiInteractionTests()
+        fixture.setUp()
+        self.a = fixture.app
+
+    def test_grid_ulp_zero_and_large(self):
+        for bounds, size in [([30, 120, 30.1, 120.15], 0.05), ([0, 0, 1, 1], 0), ([0, 0, 1.00000001, 1], 0.1)]:
+            self.assertEqual(math.prod(db.tile_grid(bounds, size)), len(db.split_bbox(bounds, size, 2000)))
+        self.assertEqual(db.tile_grid([-90, -180, 90, 180], 1e-7), (1800000000, 3600000000))
+        self.a.tile_size.set("0.000001")
+        with self.assertRaisesRegex(ValueError, "调大网格"):
+            self.a._plan(True)
+
+    def test_canvas_inverse_and_reversed_drag(self):
+        for width in (600, 750, 1000):
+            v = mv.View(width, 401, (30, 120, 31, 121))
+            p, q = v.point(121, 31), v.point(120, 30)
+            for got, want in zip(v.selection(p, q), (30, 120, 31, 121)):
+                self.assertAlmostEqual(got, want)
+            self.assertEqual(v.selection(q, p), v.selection(p, q))
+            for _, (x, y) in v.tiles():
+                self.assertTrue(-256 < x < v.w and -256 < y < v.h)
+        for lat in (-90, -85, 0, 86, 90):
+            self.assertAlmostEqual(mv.latitude(mv.merc(lat)), lat)
+
+    def test_paste_and_explicit_confirmation(self):
+        for bad in ("1,2,3", "nan 2 3 4", "0 170 1 -170", "0 180 90 190", "0,,1,2,3"):
+            with self.assertRaises(ValueError):
+                tm.parse_box(bad)
+        a = self.a
+        a.source_mode.set("shp")
+        with patch.object(gui.messagebox, "askyesno", side_effect=[False, True]):
+            a.set_box((1, 2, 3, 4))
+            self.assertEqual(a.source_mode.get(), "shp")
+            a.set_box(tm.parse_box("1，2，3，4"))
+            self.assertEqual(a.source_mode.get(), "bbox")
+            self.assertEqual(a._current_bbox(), (1, 2, 3, 4))
+
+    def test_shape_cache_crs_cli_and_hole(self):
+        path = self.root / "研究 区.shp"
+        with shapefile.Writer(str(path)) as f:
+            f.field("id", "C")
+            f.poly(
+                [
+                    [(0, 0), (0, 3), (3, 3), (3, 0), (0, 0)],
+                    [(1, 1), (2, 1), (2, 2), (1, 2), (1, 1)],
+                    [(4, 0), (4, 1), (5, 1), (5, 0), (4, 0)],
+                ]
+            )
+            f.record("a")
+        with self.assertRaisesRegex(ValueError, "--shp-crs"):
+            mv.preview(mv.shape_key(path, ""))
+        key = mv.shape_key(path, "EPSG:4326")
+        bounds, rings = mv.preview(key)
+        self.assertEqual(bounds, (0, 0, 3, 5))
+        self.assertEqual(sorted(h for h, _ in rings), [False, False, True])
+        self.assertIs(mv.preview(key), mv.preview(key))
+        path.with_suffix(".cpg").write_text("utf8")
+        self.assertNotEqual(key, mv.shape_key(path, "EPSG:4326"))
+        self.assertNotEqual(bounds, mv.preview(mv.shape_key(path, "EPSG:3857"))[0])
+        a = self.a
+        a.shp_path.set(str(path))
+        a.source_mode.set("shp")
+        a.shp_crs.set("EPSG:4326")
+        a.estimate = Mock()
+        a.shape_id = a._area_key()
+        a.shape_data = mv.preview(a.shape_id)
+        a.tile_size.set("0")
+        a.cache_dir.set("cache")
+        a.endpoints.set("http://127.0.0.1:1")
+        a.retries.set("0")
+        element = {
+            "type": "way",
+            "id": 1,
+            "tags": {"building": "yes"},
+            "geometry": [{"lon": x, "lat": y} for x, y in [(1.1, 1.1), (1.1, 1.4), (1.4, 1.4), (1.4, 1.1), (1.1, 1.1)]],
+        }
+        db.write_cached_response(self.root / "cache", db.cache_key(list(bounds), None), {"elements": [element]})
+        for mode, expected in [("shp", 0), ("bbox", 1)]:
+            a.source_mode.set(mode)
+            for var, val in zip(a.coordinates.values(), bounds):
+                var.set(str(val))
+            a.output_path.set(f"中文 路径/{mode}.geojson")
+            plan = a._plan(True)
+            self.assertEqual(plan.bounds, bounds)
+            self.assertEqual(shlex.split(plan.shell(False).split(" && ")[1]), list(plan.argv))
+            self.assertFalse((self.root / a.output_path.get()).exists())
+            res = subprocess.run([*plan.argv, "--progress-json"], cwd=plan.cwd, text=True, capture_output=True, timeout=12)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            state = tm.Progress()
+            for line in res.stdout.splitlines():
+                state.accept(line)
+            self.assertEqual(state.done, {1})
+            self.assertEqual(state.written["features"], expected)
+            self.assertEqual(len(json.loads((self.root / a.output_path.get()).read_text())["features"]), expected)
+            plain = subprocess.check_output(plan.argv, cwd=plan.cwd, text=True, timeout=12)
+            self.assertNotIn("@osm", plain)
+
+    def test_no_preview_side_effects_and_escaping(self):
+        a = self.a
+        a.cache_dir.set("cache dir")
+        a.refresh_cache.set("1")
+        a.save_raw.set("测试 路径/raw.json")
+        a.endpoints.set("https://example.org/a, https://example.org/b")
+        a.output_path.set("new dir/张's.geojson")
+        plan = a._plan(True)
+        self.assertIn("--refresh-cache", plan.argv)
+        self.assertEqual(plan.argv.count("--endpoint"), 2)
+        self.assertIn("张''s", plan.shell(True))
+        self.assertEqual(list(self.root.iterdir()), [])
+        a.jobs.set("9")
+        with self.assertRaises(ValueError):
+            a._plan(True)
+
+    def test_stale_shape_and_tile(self):
+        a = self.a
+        a.shape_id = "new"
+        a.events.put(("shape", ("old", "bad")))
+        a._handle_events()
+        self.assertFalse(a.shape_error)
+        layer = mv.Layer()
+        layer.results.put((-1, "old", object()))
+        self.assertFalse(layer.drain())
+        self.assertFalse(layer.cache)
+
+    def test_offline_and_missing_pillow(self):
+        canvas = Mock()
+        canvas.view = mv.View(700, 450, (1, 2, 3, 4))
+        canvas.online.get.return_value = True
+        canvas.bounds = None
+        canvas.bbox.return_value = (0, 0, 10, 10)
+        with patch.object(mv, "Image", None):
+            mv.Map.draw(canvas)
+            canvas.layer.request.assert_called_with({})
+            self.assertIn("Pillow", canvas.create_text.call_args.kwargs["text"])
+        layer = mv.Layer()
+        with (
+            patch.object(mv, "fetch_tile", side_effect=OSError("offline")),
+            patch.object(mv.time, "sleep"),
+            patch.object(layer.pending, "get", side_effect=[(0, ["x"]), StopIteration]),
+        ):
+            with self.assertRaises(StopIteration):
+                layer.run()
+        self.assertTrue(layer.drain())
+        self.assertTrue(layer.offline)
+
+    def test_parallel_cache_retry_and_failed_write(self):
+        tiles = [[0, 0, 1, 1], [0, 1, 1, 2]]
+        db.write_cached_response(self.root, db.cache_key(tiles[1], None), {"elements": []})
+        seen = []
+        hit = threading.Event()
+
+        def done(i, n):
+            self.assertIsNotNone(db.read_cached_response(self.root, db.cache_key(tiles[i - 1], None)))
+            seen.append((i, n))
+            hit.set()
+
+        calls = []
+
+        def network(*args):
+            calls.append(args)
+            if len(calls) == 1:
+                raise OSError("retry")
+            self.assertTrue(hit.wait(3))
+            return {"elements": []}
+
+        with patch.object(db, "fetch_json", side_effect=network), patch.object(db.time, "sleep"):
+            db.collect_tile_responses(["test"], tiles, 1, 1, None, None, 2, self.root, False, False, on_done=done)
+        self.assertEqual(seen, [(2, 2), (1, 2)])
+        self.assertEqual(len(calls), 2)
+        with (
+            patch.object(db, "query_tile", return_value={"elements": []}),
+            patch.object(db, "write_cached_response", side_effect=OSError),
+        ):
+            with self.assertRaises(OSError):
+                db.collect_tile_responses(["test"], tiles, 1, 1, None, None, 1, self.root, True, False, on_done=done)
+        self.assertEqual(len(seen), 2)
+
+    def test_progress_and_cancel_retry(self):
+        a = self.a
+        with (
+            patch.object(gui.threading, "Thread"),
+            patch.object(gui.messagebox, "showerror"),
+            patch.object(gui.messagebox, "showinfo"),
+        ):
+            for code, cancel, status in [(1, False, "下载失败"), (-15, True, "已取消"), (0, True, "空结果 · 0 要素")]:
+                a._start_download()
+                self.assertFalse(a.tracker.done)
+                a.process = Mock()
+                for i in [2, 2, 1]:
+                    a.events.put(("log", "@osm " + json.dumps(dict(event="tile_done", tile=i, total=2))))
+                a._handle_events()
+                self.assertEqual(a.tracker.done, {1, 2})
+                self.assertTrue(a.running)
+                a.cancel_requested = cancel
+                a.events.put(("log", '@osm {"event":"written","features":0,"diagnostics":{}}'))
+                a.events.put(("finished", (code, self.root / "中文 路径.geojson")))
+                a._handle_events()
+                self.assertEqual(a.status_label.configure.call_args.kwargs["text"], status)
+
+    def test_dates_radius_and_source_isolation(self):
+        a = self.a
+        a.basemap_date_start.set("2024-02-29")
+        for end in ("2024-02-28", "2024-02-30", ""):
+            a.basemap_date_end.set(end)
+            with self.assertRaises(ValueError):
+                a._dates()
+        a.basemap_date_end.set("2024-02-29")
+        a.coordinates["北"].set("31")
+        self.assertGreater(gui.bbox_center_and_radius(a._plan().bounds)[2], 5000)
+        with patch.object(gui.messagebox, "showerror") as err:
+            a._start_basemap_download()
+            self.assertIn("5,000", err.call_args.args[1])
+        self.assertTrue(a._plan(True).argv)
+        dirs = {
+            gui.basemap_run_directory(self.root, name, *gui.bbox_center_and_radius((lat, 120, lat + 0.001, 120.001)), 18)
+            for lat in (30, 31)
+            for name in ("osm", "esri")
+        }
+        self.assertEqual(len(dirs), 4)
+
+    def test_raw_output_is_not_success(self):
+        a = self.a
+        a.running = True
+        a.events.put(("log", '@osm {"event":"tile_done","tile":1,"total":1}'))
+        a.events.put(("log", "Saved raw.json"))
+        a.events.put(("finished", (0, self.root / "absent.geojson")))
+        with patch.object(gui.messagebox, "showerror") as failed:
+            a._handle_events()
+            failed.assert_called_once()
+        self.assertIsNone(a.result_path)
+
+    def test_rate_limit_and_high_latitude(self):
+        layer = mv.Layer()
+        err = mv.HTTPError("https://example.invalid", 429, "busy", {"Retry-After": "120"}, None)
+        with (
+            patch.object(mv, "fetch_tile", side_effect=err),
+            patch.object(mv.time, "sleep"),
+            patch.object(mv.time, "time", return_value=50),
+            patch.object(layer.pending, "get", side_effect=[(0, ["x"]), StopIteration]),
+        ):
+            with self.assertRaises(StopIteration):
+                layer.run()
+        self.assertEqual(layer.resume, 170)
+        canvas = Mock()
+        canvas.view = mv.View(700, 450, (86, 2, 87, 4))
+        canvas.bounds = None
+        canvas.bbox.return_value = (0, 0, 10, 10)
+        canvas.online.get.return_value = True
+        with patch.object(mv, "Image", object()):
+            mv.Map.draw(canvas)
+        canvas.layer.request.assert_called_with({})
+        self.assertIn("高纬", canvas.create_text.call_args.kwargs["text"])
+
+    def test_preferences(self):
+        path = self.root / "settings.json"
+        tm.save_theme("Dark", path)
+        self.assertEqual(tm.preferences(path), "Dark")
+        self.assertEqual(set(json.loads(path.read_text())), {"theme", "version"})
+        tm.save_theme(None, path)
+        self.assertFalse(path.exists())
+
+    def test_idle_switch_isolates_logs_paths_and_progress(self):
+        a = self.a
+        a._pages = {"buildings": Mock(), "basemap": Mock()}
+        for attr in ("task_selector", "latest", "log_title", "log", "log_feedback_label", "_refresh_preview"):
+            setattr(a, attr, Mock())
+        a.status_label.cget.side_effect = lambda key: {"text": "空结果 · 0 要素", "text_color": gui.MOSS}[key]
+        a.latest.cget.return_value = "建筑摘要"
+        a.progress.get.return_value = 1
+        a.log.get.return_value = "建筑历史"
+        a.result_path = self.root / "建筑.geojson"
+        a._basemap_error = "missing"
+        a.switch("影像底图")
+        self.assertEqual(a.download_button.configure.call_args.kwargs["state"], "disabled")
+        a.progress.set.assert_called_with(0)
+        self.assertIsNone(a.result_path)
+        self.assertIn("TiffGetter", a.log.insert.call_args.args[1])
+        self.assertNotIn("建筑历史", a.log.insert.call_args.args[1])
+        with patch.object(a, "_open_basemap_directory") as op:
+            a.open_result()
+            op.assert_called_once()
+        a.switch("建筑轮廓")
+        self.assertEqual(a.download_button.configure.call_args.kwargs["state"], "normal")
+        a.progress.set.assert_called_with(1)
+        a.log.insert.assert_called_with("end", "建筑历史")
+        a.latest.configure.assert_called_with(text="建筑摘要")
+        with patch.object(gui, "open_directory") as op:
+            a.open_result()
+            op.assert_called_once_with(self.root / "建筑.geojson")
+
+    def test_running_switch_cannot_retarget_cancel(self):
+        a = self.a
+        a.task_selector = Mock()
+        for kind, name in [("buildings", "影像底图"), ("basemap", "建筑轮廓")]:
+            a.kind = a._active_page = kind
+            a.set_running(True)
+            a.task_selector.configure.assert_called_with(state="disabled")
+            a.switch(name)
+            self.assertEqual(a._active_page, kind)
+            with patch.object(a, "_cancel_download") as building, patch.object(a, "_cancel_basemap_download") as imagery:
+                a.cancel()
+                self.assertEqual((building.called, imagery.called), (kind == "buildings", kind == "basemap"))
+            a.set_running(False)
+            a.task_selector.configure.assert_called_with(state="normal")
+
+    def test_preview_matches_modern_and_legacy_request(self):
+        from types import SimpleNamespace as NS
+
+        a = self.a
+        a.estimate = Mock()
+        a._active_page = "basemap"
+        a._refresh_preview()
+        text = a.estimate.configure.call_args.kwargs["text"]
+        self.assertIn("外框约", text)
+        self.assertIn("南30.74013", text)
+        self.assertIn("东120.49184", text)
+        for modern in (False, True):
+            api = NS(FetchRequest=NS, FetchOptions=NS, Point=NS, OutputOptions=NS, CancelToken=object)
+            client = Mock()
+            client.fetch.return_value = NS(items=[], status="failed", exit_code=1)
+            a._basemap_backend = gui.BasemapBackend([], api if modern else None, client, Mock())
+            with patch.object(gui.threading, "Thread") as thread, patch.object(a, "_fetch_legacy", return_value=[]) as legacy:
+                a._start_basemap_download()
+                a._run_basemap(*thread.call_args.kwargs["args"])
+                if modern:
+                    req = client.fetch.call_args.args[0]
+                    lat, lon, r = req.points[0].lat, req.points[0].lon, req.options.buffer_radius_m
+                else:
+                    values = legacy.call_args.kwargs
+                    lat, lon, r = values["lat"], values["lon"], values["buffer_size"]
+                self.assertIn(f"{lat:.6f}, {lon:.6f}", text)
+                self.assertEqual(r, 654)
+                self.assertIn(f"半径 {r} 米", text)
+            a.running = False
+
+    def test_chinese_diagnostics_preserve_only_present_counts(self):
+        self.assertEqual(
+            gui.diagnostic_summary({"invalid_geometry": 0, "filtered_elements": 5, "future": 2}),
+            "丢弃与过滤统计  无效几何 0 · 按类型过滤 5 · future 2",
+        )
+        self.assertEqual(gui.diagnostic_summary(dict.fromkeys(db.DIAGNOSTIC_KEYS, 0)).count(" 0"), len(db.DIAGNOSTIC_KEYS))
+
+    def _study(self, name="site", projected=False):
+        from pyproj import CRS, Transformer
+        from contextlib import ExitStack
+
+        path = self.root / (name + ".shp")
+        ring = [(120, 30), (120, 30.02), (120.02, 30.02), (120.02, 30), (120, 30)]
+        if projected:
+            tr = Transformer.from_crs(4326, 3857, always_xy=True)
+            ring = [tr.transform(*point) for point in ring]
+        else:
+            path.with_suffix(".prj").write_text(CRS.from_epsg(4326).to_wkt())
+        with ExitStack() as stack:
+            files = {ext: stack.enter_context(path.with_suffix("." + ext).open("w+b")) for ext in ("shp", "shx", "dbf")}
+            with shapefile.Writer(**files) as writer:
+                writer.field("id", "C")
+                writer.poly([ring])
+                writer.record("a")
+        for ext in (".cpg", ".fields.json", ".metadata.json", ".shp.xml"):
+            path.with_suffix(ext).write_text("UTF-8" if ext == ".cpg" else "{}")
+        return path
+
+    def test_crs_reset_browse_manual_and_late_preview(self):
+        old = self._study("mercator", True)
+        new = self._study()
+        a = self.a
+        a.source_mode.set("shp")
+        a.estimate = Mock()
+        a.tile_size.set("0")
+        a.output_path.set("clipped.geojson")
+        a.cache_dir.set("cache")
+        a.retries.set("0")
+        a.endpoints.set("http://127.0.0.1:1")
+        bounds = (30.0, 120.0, 30.02, 120.02)
+
+        def element(i, x):
+            return {
+                "type": "way",
+                "id": i,
+                "tags": {"building": "yes"},
+                "geometry": [
+                    {"lon": x + dx, "lat": 30.005 + dy} for dx, dy in [(0, 0), (0, 0.003), (0.004, 0.003), (0.004, 0), (0, 0)]
+                ],
+            }
+
+        db.write_cached_response(
+            self.root / "cache", db.cache_key(list(bounds), None), {"elements": [element(1, 120.018), element(2, 120.04)]}
+        )
+        for browse in (True, False):
+            with self.subTest(browse=browse), patch.object(gui.threading, "Thread"):
+                a.shp_path.set(str(old))
+                a.shp_crs.set("EPSG:3857")
+                a._refresh_preview()
+                previous = a.shape_id
+                a._load_shape(previous)
+                a._handle_events()
+                self.assertAlmostEqual(a._basemap_bbox()[1], 120)
+                if browse:
+                    with patch.object(gui.filedialog, "askopenfilename", return_value=str(new)):
+                        a._choose_shp()
+                else:
+                    a.shp_path.set(str(new))
+                self.assertEqual(a.shp_crs.get(), "")
+                a.events.put(("shape", (previous, "obsolete")))
+                a._handle_events()
+                self.assertIsNone(a._basemap_bbox())
+                a._refresh_preview()
+                a._load_shape(a.shape_id)
+                a._handle_events()
+                self.assertEqual(a.preview_canvas.area.call_args.args[0], bounds)
+                self.assertEqual(a._plan().grid, (1, 1))
+                a.copy_cli()
+                cmd = a.master.clipboard_append.call_args.args[0]
+                self.assertNotIn("--shp-crs", cmd)
+                self.assertNotIn("3857", cmd)
+                plan = a._plan(True)
+                self.assertEqual(cmd, plan.shell())
+                argv = list(plan.argv)
+                self.assertEqual(argv[argv.index("--shp") + 1], str(new))
+                self.assertAlmostEqual(gui.bbox_center_and_radius(a._basemap_bbox())[0], 30.01)
+                self.assertAlmostEqual(gui.bbox_center_and_radius(a._basemap_bbox())[1], 120.01)
+                result = subprocess.run(argv, cwd=self.root, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                features = json.loads((self.root / "clipped.geojson").read_text())["features"]
+                self.assertEqual(len(features), 1)
+                self.assertAlmostEqual(db.shape(features[0]["geometry"]).bounds[2], 120.02)
+
+    def _hashes(self, source):
+        import hashlib
+
+        return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in source.parent.glob(source.stem + ".*")}
+
+    def test_conflicts_cli_gui_keep_all_source_hashes(self):
+        import sys
+
+        source = self._study()
+        hashes = self._hashes(source)
+        self.assertEqual(len(hashes), 8)
+        (self.root / "sub").mkdir()
+        (self.root / "hard.json").hardlink_to(source.with_suffix(".dbf"))
+        (self.root / "other.shx").hardlink_to(source.with_suffix(".prj"))
+        cases = [
+            ("site.shp", ""),
+            ("sub/../site.shp", ""),
+            ("SITE.SHP", ""),
+            ("site.metadata.json", ""),
+            ("site.gpkg", ""),
+            ("hard.json", ""),
+            ("other.shp", ""),
+            ("ok.json", "hard.json"),
+        ]
+        for ext in db.SHP_OUTPUT_EXTENSIONS + (".shp.xml",):
+            cases.append(("ok.geojson", "site" + ext))
+        try:
+            (self.root / "link.json").symlink_to(source)
+            (self.root / "out.prj").symlink_to(source.with_suffix(".cpg"))
+            (self.root / "alias").symlink_to(self.root, target_is_directory=True)
+            cases.extend([("link.json", ""), ("out.shp", ""), ("ok.json", "link.json"), ("alias/site.shp", "")])
+        except OSError:
+            if sys.platform != "win32":
+                raise
+        a = self.a
+        a.source_mode.set("shp")
+        a.shp_path.set(str(source))
+        for target, raw in cases:
+            with self.subTest(target=target, raw=raw):
+                a.output_path.set(target)
+                a.save_raw.set(raw)
+                with patch.object(gui.threading, "Thread") as thread, patch.object(gui.messagebox, "showerror") as err:
+                    a._start_download()
+                    thread.assert_not_called()
+                    self.assertIn("冲突", err.call_args.args[1])
+                self.assertEqual(self._hashes(source), hashes)
+                argv = ["cli", "--shp", str(source), "--output", str(self.root / target)]
+                if raw:
+                    argv.extend(["--save-raw", str(self.root / raw)])
+                with (
+                    patch.object(sys, "argv", argv),
+                    patch.object(db, "fetch_and_convert") as fetch,
+                    patch("builtins.print") as log,
+                ):
+                    self.assertEqual(db.main(), 1)
+                    fetch.assert_not_called()
+                    self.assertIn("冲突", log.call_args.args[0])
+                self.assertEqual(self._hashes(source), hashes)
+
+    def test_new_hardlink_during_download_is_rechecked_before_raw_and_output(self):
+        import sys
+
+        source = self._study()
+        hashes = self._hashes(source)
+        for raw in (True, False):
+            output = self.root / "out.shp"
+            link = self.root / ("raw.json" if raw else "out.dbf")
+
+            def fetch(**kwargs):
+                link.hardlink_to(source.with_suffix(".prj"))
+                return {"features": [], "metadata": {"diagnostics": {}}}, [], []
+
+            argv = ["cli", "--shp", str(source), "--output", str(output)]
+            if raw:
+                argv.extend(["--save-raw", str(link)])
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(db, "fetch_and_convert", side_effect=fetch),
+                patch.object(db, "write_output") as write,
+                patch("builtins.print") as log,
+            ):
+                self.assertEqual(db.main(), 1)
+                self.assertIn("冲突", log.call_args.args[0])
+                write.assert_not_called()
+            self.assertEqual(self._hashes(source), hashes)
+            link.unlink()
+
+    def test_lock_parameter_changes_until_all_terminal_states(self):
+        a = self.a
+        before = a._current_bbox()
+        with patch.object(gui.messagebox, "showinfo"), patch.object(gui.messagebox, "showerror"):
+            for code, cancel in [(0, False), (1, False), (-15, True)]:
+                a.set_running(True)
+                a.process = Mock()
+                a.cancel_requested = cancel
+                a.set_box((1, 2, 3, 4))
+                a._select_source("shp")
+                a._select_preset("7 天前")
+                a.coordinates["南"].set("0")
+                a.jobs.set("8")
+                a.shp_path.set("wrong.shp")
+                a.shp_crs.set("EPSG:3857")
+                self.assertEqual(a._current_bbox(), before)
+                self.assertEqual(
+                    (a.source_mode.get(), a.jobs.get(), a.shp_path.get(), a.shp_crs.get()), ("bbox", "1", "", "")
+                )
+                self.assertEqual(a.snapshot_preset.get(), "最新数据")
+                a.events.put(("finished", (code, self.root / "out.json")))
+                a._handle_events()
+                a.jobs.set("2")
+                self.assertEqual(a.jobs.get(), "2")
+                a.jobs.set("1")
+
+    def test_preview_sources_url_blocked_detection_and_source_switch_recovery(self):
+        self.assertEqual(
+            mv.tile_url("esri", 15, 27350, 13440),
+            "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/15/13440/27350",
+        )
+        self.assertEqual(mv.tile_url("osm_de", 15, 27350, 13440), "https://tile.openstreetmap.de/15/27350/13440.png")
+        self.assertEqual(mv.tile_url("opentopomap", 15, 27350, 13440), "https://a.tile.opentopomap.org/15/27350/13440.png")
+        self.assertEqual(mv.tile_url("osm", 15, 27350, 13440), "https://tile.openstreetmap.org/15/27350/13440.png")
+
+        # Fake-200 OSM blocked PNG must raise TileBlockedError instead of rendering as a map tile.
+        blocked_bytes = b"simulated-osm-blocked-tile"
+        blocked_hash = mv.hashlib.sha256(blocked_bytes).hexdigest()
+        fake_response = Mock()
+        fake_response.__enter__ = Mock(return_value=fake_response)
+        fake_response.__exit__ = Mock(return_value=False)
+        fake_response.read.return_value = blocked_bytes
+        mv.fetch_tile.cache_clear()
+        with (
+            patch.object(mv, "OSM_BLOCKED_HASHES", frozenset({blocked_hash})),
+            patch.object(mv, "urlopen", return_value=fake_response),
+        ):
+            with self.assertRaises(mv.TileBlockedError):
+                mv.fetch_tile(("osm", 12, 3418, 1680))
+        mv.fetch_tile.cache_clear()
+
+        # Blocking OSM must set blocked flag without stalling a switch to Esri.
+        layer = mv.Layer()
+        layer.set_source("osm")
+        with (
+            patch.object(mv, "fetch_tile", side_effect=mv.TileBlockedError("403")),
+            patch.object(mv.time, "sleep"),
+            patch.object(mv.time, "time", return_value=100),
+            patch.object(layer.pending, "get", side_effect=[(0, [("osm", 12, 3418, 1680)]), StopIteration]),
+        ):
+            with self.assertRaises(StopIteration):
+                layer.run()
+        self.assertTrue(layer.drain())
+        self.assertTrue(layer.offline)
+        self.assertTrue(layer.blocked)
+        self.assertEqual(layer.resume, 160)
+
+        canvas = Mock()
+        canvas.view = mv.View(700, 450, (30.742, 120.48, 30.75, 120.49))
+        canvas.online.get.return_value = True
+        canvas.source.get.return_value = "osm"
+        canvas.layer = layer
+        canvas.bounds = None
+        canvas.bbox.return_value = (0, 0, 10, 10)
+        with patch.object(mv, "Image", object()):
+            mv.Map.draw(canvas, request=False)
+        self.assertIn("403", canvas.create_text.call_args.kwargs["text"])
+
+        layer.set_source("esri")
+        self.assertEqual(layer.resume, 0)
+        self.assertFalse(layer.offline)
+        self.assertFalse(layer.blocked)
+
+    def test_irregular_polygon_wkt_cli_clip_and_switch_confirmation(self):
+        # Triangle polygon: (120.0, 30.0) -> (120.04, 30.0) -> (120.0, 30.04)
+        wkt, bounds, rings = tm.polygon_wkt([(120.0, 30.0), (120.04, 30.0), (120.0, 30.04)])
+        self.assertEqual(bounds, (30.0, 120.0, 30.04, 120.04))
+        self.assertEqual(len(rings), 1)
+        # Self-intersecting bowtie polygon must be rejected.
+        with self.assertRaisesRegex(ValueError, "invalid|self-intersecting"):
+            tm.polygon_wkt([(120.0, 30.0), (120.04, 30.04), (120.04, 30.0), (120.0, 30.04)])
+
+        a = self.a
+        a.set_polygon(wkt, bounds, rings)
+        self.assertEqual(a.source_mode.get(), "polygon")
+        self.assertEqual(a._basemap_bbox(), bounds)
+        # Re-boxing in polygon mode must ask confirmation before dropping clip boundary.
+        with patch.object(gui.messagebox, "askyesno", return_value=False):
+            a.set_box((30.0, 120.0, 30.01, 120.01))
+            self.assertEqual(a.source_mode.get(), "polygon")
+
+        # Real cached CLI run with --polygon must clip out a building outside the triangle but inside its bbox.
+        a.tile_size.set("0")
+        a.cache_dir.set("poly_cache")
+        a.endpoints.set("http://127.0.0.1:1")
+        a.retries.set("0")
+        a.output_path.set("poly_out/buildings.geojson")
+        inside_bldg = {
+            "type": "way",
+            "id": 101,
+            "tags": {"building": "yes"},
+            "geometry": [
+                {"lon": x, "lat": y}
+                for x, y in [(120.005, 30.005), (120.005, 30.01), (120.01, 30.01), (120.01, 30.005), (120.005, 30.005)]
+            ],
+        }
+        outside_in_bbox_bldg = {
+            "type": "way",
+            "id": 102,
+            "tags": {"building": "yes"},
+            "geometry": [
+                {"lon": x, "lat": y}
+                for x, y in [(120.03, 30.03), (120.03, 30.035), (120.035, 30.035), (120.035, 30.03), (120.03, 30.03)]
+            ],
+        }
+        db.write_cached_response(
+            self.root / "poly_cache",
+            db.cache_key(list(bounds), None),
+            {"elements": [inside_bldg, outside_in_bbox_bldg]},
+        )
+        plan = a._plan(True)
+        self.assertIn("--polygon", plan.argv)
+        res = subprocess.run([*plan.argv, "--progress-json"], cwd=plan.cwd, text=True, capture_output=True, timeout=12)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads((self.root / "poly_out/buildings.geojson").read_text(encoding="utf-8"))
+        self.assertEqual(len(data["features"]), 1)
+        self.assertEqual(data["features"][0]["properties"]["osm_id"], 101)
+
+    def test_building_vector_preview_extraction_cap_and_stale_discard(self):
+        geojson = {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"osm_id": 1},
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [
+                            [[120.48, 30.74], [120.481, 30.74], [120.481, 30.741], [120.48, 30.74]],
+                            [[120.4802, 30.7402], [120.4804, 30.7402], [120.4804, 30.7404], [120.4802, 30.7402]],
+                        ],
+                    },
+                }
+            ],
+        }
+        rings, total, shown = mv.extract_building_rings(geojson)
+        self.assertEqual((total, shown), (1, 1))
+        self.assertEqual([h for h, _ in rings], [False, True])
+
+        a = self.a
+        a.estimate = Mock()
+        a.preview_canvas = Mock()
+        a.tile_size.set("0.001")  # Exceeds 4-tile preview cap
+        a.preview_buildings()
+        self.assertIn("预览上限为 4 块", a.estimate.configure.call_args.kwargs["text"])
+
+        # Stale preview result must be ignored; matching generation updates canvas.
+        a.tile_size.set("0.05")
+        a._building_preview_gen = 5
+        a.events.put(("building_preview", (4, rings, 1, 1, "")))
+        a._handle_events()
+        a.preview_canvas.set_buildings.assert_not_called()
+        a.events.put(("building_preview", (5, rings, 1, 1, "")))
+        a._handle_events()
+        a.preview_canvas.set_buildings.assert_called_once()
+        self.assertIn("1 栋建筑", a.preview_canvas.set_buildings.call_args.args[1])

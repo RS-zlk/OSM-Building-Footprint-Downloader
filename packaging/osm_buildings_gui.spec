@@ -12,6 +12,7 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 ROOT = Path(SPECPATH).resolve().parent
 home = Path(os.environ.get("TIFFGETTER_HOME", ROOT.parent / "TiffGetter")).resolve()
 pathex = [str(ROOT)]
+# Keep optional image codecs separate from backend discovery.
 hiddenimports = []
 datas = collect_data_files("customtkinter") + collect_data_files("certifi")
 
@@ -101,7 +102,7 @@ a = Analysis(
     binaries=[],
     datas=datas,
     hiddenimports=hiddenimports,
-    hookspath=[],
+    hookspath=[str(ROOT / "packaging" / "hooks")],
     hooksconfig={},
     runtime_hooks=[],
     excludes=EXCLUDES,
