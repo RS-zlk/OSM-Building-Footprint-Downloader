@@ -159,7 +159,7 @@ def tile_url(source, z, x, y):
     return f"{source}/{z}/{x}/{y}.png"
 
 
-def extract_building_rings(geojson, max_features=3000):
+def extract_building_rings(geojson, max_features=3000, max_points_per_ring=200):
     """Extract drawable (is_hole, coords) rings from a GeoJSON FeatureCollection."""
     features = geojson.get("features") or []
     total = len(features)
@@ -173,6 +173,12 @@ def extract_building_rings(geojson, max_features=3000):
         for poly in polygons:
             for index, ring in enumerate(poly):
                 if len(ring) >= 3:
+                    if len(ring) > max_points_per_ring:
+                        step = max(1, len(ring) // max_points_per_ring)
+                        sampled = ring[::step]
+                        if sampled[-1] != ring[-1]:
+                            sampled = [*sampled, ring[-1]]
+                        ring = sampled
                     rings.append((index > 0, tuple((pt[0], pt[1]) for pt in ring)))
     return rings, total, shown
 
@@ -192,28 +198,58 @@ def fetch_tile(key):
 
 
 class Layer:
-    """A single rate-limited consumer. Replace pending work on every viewport change."""
+    """Rate-limited bounded concurrent tile loader with per-source backoff and clean shutdown."""
 
     def __init__(self):
         self.cache = {}
         self.pending = queue.Queue(maxsize=1)
         self.results = queue.Queue()
+        self._lock = threading.Lock()
         self.generation = 0
         self.resume = 0
         self._source_resume = {}
+        self._source_reason = {}
         self._active_source = ""
         self.offline = False
         self.blocked = False
+        self._closed = False
+        self._pool = None
         self.worker = None
 
     def set_source(self, source):
-        self._active_source = source
-        self.resume = self._source_resume.get(source, 0)
-        self.offline = False
-        self.blocked = False
+        with self._lock:
+            self._active_source = source
+            until = self._source_resume.get(source, 0)
+            reason = self._source_reason.get(source, "")
+            self.resume = until
+            self.offline = False
+            self.blocked = reason == "blocked" and time.time() < until
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self.generation += 1
+            pool = self._pool
+            self._pool = None
+        try:
+            self.pending.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            self.pending.put_nowait(None)
+        except queue.Full:
+            pass
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     def request(self, keys):
-        self.generation += 1
+        with self._lock:
+            if self._closed:
+                return
+            self.generation += 1
+            gen = self.generation
         missing = [k for k in keys if k not in self.cache]
         if not missing:
             self.offline = False
@@ -226,16 +262,39 @@ class Layer:
             self.pending.get_nowait()
         except queue.Empty:
             pass
-        self.pending.put((self.generation, missing))
+        self.pending.put((gen, missing))
+
+    def _source_key(self, key):
+        return key[0] if isinstance(key, tuple) else str(key)
+
+    def _record_error(self, src, delay, is_blocked):
+        now = time.time()
+        candidate = now + delay
+        with self._lock:
+            prev_until = self._source_resume.get(src, 0)
+            prev_reason = self._source_reason.get(src, "")
+            # Never shorten an active server-imposed backoff window.
+            until = max(prev_until, candidate)
+            if is_blocked or (prev_reason == "blocked" and prev_until > now):
+                reason = "blocked"
+            else:
+                reason = "offline"
+            self._source_resume[src] = until
+            self._source_reason[src] = reason
+            if not self._active_source or src == self._active_source:
+                self.resume = max(self.resume, until)
+            return reason
 
     def _fetch_one(self, generation, key):
         time.sleep(0.05)
-        if generation != self.generation:
-            return None
-        src = key[0] if isinstance(key, tuple) else str(key)
-        until = self._source_resume.get(src, self.resume if not self._active_source else 0)
+        with self._lock:
+            if self._closed or generation != self.generation:
+                return None
+            src = self._source_key(key)
+            until = self._source_resume.get(src, self.resume if not self._active_source else 0)
+            reason = self._source_reason.get(src, "blocked" if self.blocked else "offline")
         if time.time() < until:
-            return (None, "blocked" if self.blocked else "offline")
+            return (None, reason or "offline")
         try:
             img = fetch_tile(key)
         except Exception as exc:
@@ -249,39 +308,87 @@ class Layer:
                     )
                 except (ValueError, TypeError, OverflowError):
                     delay = 60
-            resume_at = time.time() + delay
-            self._source_resume[src] = resume_at
-            if not self._active_source or src == self._active_source:
-                self.resume = resume_at
-            return (None, "blocked" if is_blocked else "offline")
+            # Always record backoff even if viewport generation changed, so server limits are respected.
+            reason = self._record_error(src, delay, is_blocked)
+            with self._lock:
+                if self._closed or generation != self.generation:
+                    return None
+            return (None, reason)
+        with self._lock:
+            if self._closed or generation != self.generation:
+                return None
         return (key, img)
 
     def run(self):
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
-        while True:
-            generation, keys = self.pending.get()
-            if len(keys) <= 1:
-                for key in keys:
-                    outcome = self._fetch_one(generation, key)
-                    if outcome is not None:
-                        self.results.put((generation, outcome[0], outcome[1]))
-                continue
-            futures = [pool.submit(self._fetch_one, generation, key) for key in keys]
-            for future in concurrent.futures.as_completed(futures):
-                if generation != self.generation:
+        with self._lock:
+            if self._closed:
+                pool.shutdown(wait=False, cancel_futures=True)
+                return
+            self._pool = pool
+        try:
+            while True:
+                item = self.pending.get()
+                if item is None:
                     break
-                outcome = future.result()
-                if outcome is None:
+                generation, keys = item
+                if len(keys) <= 1:
+                    for key in keys:
+                        outcome = self._fetch_one(generation, key)
+                        if outcome is not None:
+                            self.results.put((generation, outcome[0], outcome[1]))
                     continue
-                self.results.put((generation, outcome[0], outcome[1]))
-                if outcome[0] is None:
-                    break
+                # Rolling window of at most 4 in-flight futures to avoid queueing an entire stale batch.
+                it = iter(keys)
+                in_flight = set()
+                aborted = False
+
+                def refill():
+                    while len(in_flight) < 4 and not aborted:
+                        with self._lock:
+                            if self._closed or generation != self.generation:
+                                return
+                        try:
+                            nxt = next(it)
+                        except StopIteration:
+                            return
+                        in_flight.add(pool.submit(self._fetch_one, generation, nxt))
+
+                refill()
+                while in_flight:
+                    done, in_flight = concurrent.futures.wait(
+                        in_flight, return_when=concurrent.futures.FIRST_COMPLETED
+                    )
+                    for future in done:
+                        outcome = future.result()
+                        if outcome is None:
+                            continue
+                        with self._lock:
+                            stale = self._closed or generation != self.generation
+                        if stale:
+                            aborted = True
+                            continue
+                        self.results.put((generation, outcome[0], outcome[1]))
+                        if outcome[0] is None:
+                            aborted = True
+                    if aborted:
+                        for f in in_flight:
+                            f.cancel()
+                        break
+                    refill()
+        finally:
+            with self._lock:
+                if self._pool is pool:
+                    self._pool = None
+            pool.shutdown(wait=False, cancel_futures=True)
 
     def drain(self):
         changed = False
         while not self.results.empty():
             gen, key, img = self.results.get_nowait()
-            if gen != self.generation:
+            with self._lock:
+                current = self.generation
+            if gen != current:
                 continue
             changed = True
             if key is None or img is None:
@@ -308,7 +415,9 @@ class Map(tk.Canvas):
         self.layer.set_source(DEFAULT_SOURCE)
         self.locked = False
         self.start = (0, 0)
-        self._action = "pan"
+        self._right_origin = (0, 0)
+        self._pan_last = (0, 0)
+        self._action = "none"
         self._right_dragged = False
         self.draft_points = []
         self._cursor_geo = None
@@ -316,6 +425,7 @@ class Map(tk.Canvas):
         self.rings = []
         self.buildings = []
         self.building_note = ""
+        self._poll_job = None
         self.bind("<Configure>", lambda e: self.fit())
         self.bind("<MouseWheel>", lambda e: self.zoom(1 if e.delta > 0 else -1, e.x, e.y))
         self.bind("<Button-4>", lambda e: self.zoom(1, e.x, e.y))
@@ -332,10 +442,23 @@ class Map(tk.Canvas):
         self.bind("<Escape>", lambda _e: self.cancel_draft())
         self.bind("<Return>", lambda _e: self.finish_polygon())
         self.bind("<BackSpace>", lambda _e: self.undo_vertex())
-        self.after(100, self.poll)
+        self.bind("<Destroy>", self._on_destroy)
+        self._poll_job = self.after(100, self.poll)
+
+    def _on_destroy(self, event):
+        if event.widget is not self:
+            return
+        if self._poll_job is not None:
+            try:
+                self.after_cancel(self._poll_job)
+            except tk.TclError:
+                pass
+            self._poll_job = None
+        self.layer.close()
 
     def set_mode(self, mode):
         self.mode.set(mode)
+        self._action = "none"
         if mode != "多边形" and self.draft_points:
             self.cancel_draft()
         else:
@@ -353,6 +476,7 @@ class Map(tk.Canvas):
         self.draw(False)
 
     def cancel_draft(self):
+        self._action = "none"
         if self.draft_points or self._cursor_geo is not None:
             self.draft_points = []
             self._cursor_geo = None
@@ -364,6 +488,7 @@ class Map(tk.Canvas):
             self.draw(False)
 
     def finish_polygon(self):
+        self._action = "none"
         if self.locked or len(self.draft_points) < 3:
             if not self.locked and self.draft_points:
                 self.notice("多边形至少需要点击 3 个顶点，再双击或点击起点闭合。")
@@ -381,9 +506,14 @@ class Map(tk.Canvas):
             self.area(bounds, rings)
 
     def poll(self):
+        self._poll_job = None
         if self.layer.drain():
             self.draw(False)
-        self.after(100, self.poll)
+        try:
+            if self.winfo_exists():
+                self._poll_job = self.after(100, self.poll)
+        except tk.TclError:
+            pass
 
     def area(self, bbox, rings=()):
         if self.bounds != bbox or self.rings != rings:
@@ -443,14 +573,16 @@ class Map(tk.Canvas):
 
     def release(self, e):
         self.delete("drag")
+        action = self._action
+        self._action = "none"
         if self.locked:
             return
-        if self._action == "box" and min(abs(self.start[0] - e.x), abs(self.start[1] - e.y)) > 3:
+        if action == "box" and min(abs(self.start[0] - e.x), abs(self.start[1] - e.y)) > 3:
             try:
                 self.select(self.view.selection(self.start, (e.x, e.y)))
             except ValueError as exc:
                 self.notice(str(exc))
-        elif self._action == "polygon" and self.view:
+        elif action == "polygon" and self.mode.get() == "多边形" and self.view:
             if max(abs(self.start[0] - e.x), abs(self.start[1] - e.y)) > 6:
                 return
             if len(self.draft_points) >= 3:
@@ -467,6 +599,7 @@ class Map(tk.Canvas):
             self.draw(False)
 
     def double_click(self, _e):
+        self._action = "none"
         if not self.locked and self.mode.get() == "多边形":
             # The preceding single-click already appended the cursor vertex; deduplicate if needed.
             if len(self.draft_points) >= 4 and self.draft_points[-1] == self.draft_points[-2]:
@@ -474,24 +607,26 @@ class Map(tk.Canvas):
             self.finish_polygon()
 
     def right_press(self, e):
-        self.start = (e.x, e.y)
+        self._right_origin = (e.x, e.y)
+        self._pan_last = (e.x, e.y)
         self._right_dragged = False
 
     def right_drag(self, e):
-        x, y = self.start
-        if math.hypot(e.x - x, e.y - y) > 3:
+        ox, oy = self._right_origin
+        if math.hypot(e.x - ox, e.y - oy) > 3:
             self._right_dragged = True
         if self.locked or self.mode.get() == "多边形":
             v = self.view
             if not v:
                 return
-            v.lon += (x - e.x) / v.scale
-            v.y += (e.y - y) / v.scale
-            self.start = (e.x, e.y)
+            lx, ly = self._pan_last
+            v.lon += (lx - e.x) / v.scale
+            v.y += (e.y - ly) / v.scale
+            self._pan_last = (e.x, e.y)
             self.draw()
         else:
             self.delete("drag")
-            self.create_rectangle(x, y, e.x, e.y, outline="#358aff", width=2, tags="drag")
+            self.create_rectangle(ox, oy, e.x, e.y, outline="#358aff", width=2, tags="drag")
 
     def right_release(self, e):
         self.delete("drag")
@@ -501,9 +636,10 @@ class Map(tk.Canvas):
             if not self._right_dragged:
                 self.undo_vertex()
             return
-        if self._right_dragged and min(abs(self.start[0] - e.x), abs(self.start[1] - e.y)) > 3:
+        ox, oy = self._right_origin
+        if self._right_dragged and min(abs(ox - e.x), abs(oy - e.y)) > 3:
             try:
-                self.select(self.view.selection(self.start, (e.x, e.y)))
+                self.select(self.view.selection((ox, oy), (e.x, e.y)))
             except ValueError as exc:
                 self.notice(str(exc))
 

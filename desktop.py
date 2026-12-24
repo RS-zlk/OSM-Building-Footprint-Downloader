@@ -491,7 +491,10 @@ class Layout:
             self._schedule_preview()
         self.map_tools.configure(state="disabled" if running else "normal")
         if hasattr(self, "preview_buildings_btn"):
-            self.preview_buildings_btn.configure(state="disabled" if running else "normal")
+            if running or self._building_preview_active > 0:
+                self.preview_buildings_btn.configure(state="disabled")
+            else:
+                self.preview_buildings_btn.configure(state="normal", text="预览建筑")
         self.preview_canvas.locked = running
         self.preview_canvas.delete("drag")
         self.download_button.configure(

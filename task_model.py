@@ -17,6 +17,8 @@ def polygon_wkt(points):
         raise ValueError("多边形至少需要 3 个顶点。")
     if pts[0] != pts[-1]:
         pts.append(pts[0])
+    if any(abs(a[0] - b[0]) > 180 for a, b in zip(pts, pts[1:])):
+        raise ValueError("疑似跨日界线，请拆分研究区。")
     wkt = "POLYGON ((" + ", ".join(f"{lon:.6f} {lat:.6f}" for lon, lat in pts) + "))"
     geom = load_polygon_wkt(wkt)
     west, south, east, north = geom.bounds
@@ -64,7 +66,7 @@ class Plan:
             def quote(v):
                 return "'" + str(v).replace("'", "''") + "'"
 
-            return "Set-Location -LiteralPath " + quote(self.cwd) + "; & " + " ".join(map(quote, self.argv))
+            return "Set-Location -LiteralPath " + quote(self.cwd) + " -ErrorAction Stop; & " + " ".join(map(quote, self.argv))
         return "cd " + shlex.quote(str(self.cwd)) + " && " + shlex.join(self.argv)
 
 

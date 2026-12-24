@@ -395,10 +395,11 @@ class DownloaderApp(Layout, ctk.CTkFrame):
         self.tracker = Progress()
         self.shape_id = self.shape_data = self.result_path = None
         self.shape_error = ""
+        self._shape_gen = 0
         self.polygon_wkt = tk.StringVar()
         self.polygon_data: tuple[tuple[float, float, float, float], list[Any]] | None = None
         self._building_preview_gen = 0
-        self._building_preview_busy = False
+        self._building_preview_active = 0
         self._building_preview_key: Any = None
         for name, value in dict(
             max_tiles="2000", jobs="1", timeout="120", deadline="0", shp_crs="", cache_dir="", refresh_cache="0", save_raw=""
@@ -417,6 +418,9 @@ class DownloaderApp(Layout, ctk.CTkFrame):
                 self.tile_size,
                 self.max_tiles,
                 self.building_values,
+                self.endpoints,
+                self.cache_dir,
+                self.refresh_cache,
                 self.basemap_date_start,
                 self.basemap_date_end,
                 self.snapshot_date_text,
@@ -568,9 +572,17 @@ class DownloaderApp(Layout, ctk.CTkFrame):
             else "当前数据源不支持历史版本，日期输入会被忽略，仅下载当前影像。"
         )
 
+    @property
+    def _building_preview_busy(self) -> bool:
+        return self._building_preview_active > 0
+
     def _start_basemap_download(self) -> None:
         """校验底图参数并在后台线程中调用 TiffGetter。"""
         if self.running:
+            return
+        if self._building_preview_active > 0:
+            self._write_log("建筑预览查询尚未结束，请稍候完成后再下载底图。")
+            messagebox.showinfo("请稍候", "建筑预览查询尚未结束，请稍候完成后再开始下载。", parent=self.master)
             return
         if self._basemap_error:
             self.basemap_status.configure(text=f"底图未配置：{BASEMAP_INSTALL}", text_color=ERROR)
@@ -744,6 +756,7 @@ class DownloaderApp(Layout, ctk.CTkFrame):
         if path == self._shp_binding or self.running:
             return
         self._shp_binding = path
+        self._shape_gen += 1
         self.shape_id = self.shape_data = None
         self.shape_error = ""
         self.shp_crs.set("")
@@ -758,14 +771,14 @@ class DownloaderApp(Layout, ctk.CTkFrame):
             raise ValueError("研究区文件必须是 .shp 格式。")
         return shape_key(path, self.shp_crs.get().strip())
 
-    def _load_shape(self, key):
+    def _load_shape(self, key, gen=None):
         try:
             if not key[1] and key[2][3] is None and key[0].is_file():
                 raise ValueError("缺少 .prj 文件，请在 --shp-crs 指定原始坐标系，例如 EPSG:4326。")
             result = preview(key)
         except Exception as exc:
-            result = str(exc)
-        self.events.put(("shape", (key, result)))
+            result = str(exc).strip() or type(exc).__name__
+        self.events.put(("shape", (self._shape_gen if gen is None else gen, key, result)))
 
     def _watch_shape(self):
         if not self.running and self.source_mode.get() == "shp" and self.shp_path.get().strip().lower().endswith(".shp"):
@@ -835,26 +848,40 @@ class DownloaderApp(Layout, ctk.CTkFrame):
         self._write_log("已复制建筑 CLI 命令" + ("（PowerShell）" if os.name == "nt" else ""))
 
     def _preview_signature(self):
+        mode = self.source_mode.get()
+        shp_identity: Any = self.shp_path.get().strip()
+        if mode == "shp" and shp_identity:
+            try:
+                shp_identity = self._area_key()
+            except (ValueError, OSError):
+                pass
         return (
-            self.source_mode.get(),
+            mode,
             self._basemap_bbox(),
-            self.shp_path.get().strip(),
+            shp_identity,
             self.shp_crs.get().strip(),
             self.polygon_wkt.get().strip(),
             self.snapshot_preset.get(),
             self.snapshot_date_text.get().strip(),
             self.snapshot_time_text.get().strip(),
-            self.building_values.get().strip(),
+            tuple(v.strip() for v in self.building_values.get().split(",") if v.strip()),
+            tuple(v.strip() for v in self.endpoints.get().split(",") if v.strip()),
+            self.tile_size.get().strip(),
+            self.max_tiles.get().strip(),
+            self.cache_dir.get().strip(),
+            self.refresh_cache.get().strip(),
         )
 
     def _clear_building_preview_silent(self):
         self._building_preview_gen += 1
-        self._building_preview_busy = False
         self._building_preview_key = None
         if hasattr(self, "preview_canvas") and hasattr(self.preview_canvas, "set_buildings"):
             self.preview_canvas.set_buildings((), "")
         if hasattr(self, "preview_buildings_btn") and not self.running:
-            self.preview_buildings_btn.configure(state="normal", text="预览建筑")
+            if self._building_preview_active > 0:
+                self.preview_buildings_btn.configure(state="disabled", text="查询中…")
+            else:
+                self.preview_buildings_btn.configure(state="normal", text="预览建筑")
         if hasattr(self, "clear_buildings_btn"):
             self.clear_buildings_btn.configure(state="disabled")
 
@@ -864,13 +891,16 @@ class DownloaderApp(Layout, ctk.CTkFrame):
 
     def preview_buildings(self):
         """按需向 Overpass 拉取当前研究区的建筑矢量并叠加在底图上预览。"""
-        if self.running or self._building_preview_busy:
+        if self.running or self._building_preview_active > 0:
             return
         try:
             plan = self._plan()
             tiles_count = math.prod(plan.grid)
             if tiles_count > 4:
                 raise ValueError(f"当前研究区预计 {tiles_count} 块，建筑预览上限为 4 块，请缩小范围后再预览（正式下载不受限）。")
+            south, west, north, east = plan.bounds
+            if (north - south) > 0.12 or (east - west) > 0.12:
+                raise ValueError("当前研究区跨度超过 0.12°，超出建筑预览安全范围，请缩小范围后再预览（正式下载不受限）。")
             snapshot_date = self._snapshot_value() or None
             mode = self.source_mode.get()
             clip_args = (
@@ -892,24 +922,42 @@ class DownloaderApp(Layout, ctk.CTkFrame):
             return
         self._building_preview_gen += 1
         gen = self._building_preview_gen
-        self._building_preview_busy = True
-        self._building_preview_key = self._preview_signature()
+        sig = self._preview_signature()
+        self._building_preview_active += 1
+        self._building_preview_key = sig
         if hasattr(self, "preview_buildings_btn"):
             self.preview_buildings_btn.configure(state="disabled", text="查询中…")
         if hasattr(self, "preview_canvas") and hasattr(self.preview_canvas, "set_buildings"):
             self.preview_canvas.set_buildings((), "正在查询 OSM 建筑轮廓…")
         self._write_log("正在查询当前研究区 OSM 建筑轮廓用于地图预览…")
-        threading.Thread(
-            target=self._run_building_preview,
-            args=(gen, list(plan.bounds), plan.tile_size, plan.limit, snapshot_date, clip_args, endpoints, building_values, cache_dir, refresh_cache),
-            daemon=True,
-        ).start()
+        try:
+            threading.Thread(
+                target=self._run_building_preview,
+                args=(
+                    gen,
+                    sig,
+                    list(plan.bounds),
+                    plan.tile_size,
+                    plan.limit,
+                    snapshot_date,
+                    clip_args,
+                    endpoints,
+                    building_values,
+                    cache_dir,
+                    refresh_cache,
+                ),
+                daemon=True,
+            ).start()
+        except Exception as exc:
+            msg = str(exc).strip() or type(exc).__name__
+            self.events.put(("building_preview", (gen, sig, False, (), 0, 0, msg)))
 
     def _run_building_preview(
-        self, gen, bbox, tile_size, max_tiles, snapshot_date, clip_args, endpoints, building_values, cache_dir, refresh_cache
+        self, gen, sig, bbox, tile_size, max_tiles, snapshot_date, clip_args, endpoints, building_values, cache_dir, refresh_cache
     ):
         import download_buildings as db
 
+        ok, rings, total, shown, err = False, (), 0, 0, ""
         try:
             kind, arg1, arg2 = clip_args
             if kind == "shp":
@@ -935,9 +983,11 @@ class DownloaderApp(Layout, ctk.CTkFrame):
                 show_progress=False,
             )
             rings, total, shown = extract_building_rings(geojson)
-            self.events.put(("building_preview", (gen, rings, total, shown, "")))
+            ok = True
         except Exception as exc:
-            self.events.put(("building_preview", (gen, (), 0, 0, str(exc))))
+            err = str(exc).strip() or type(exc).__name__
+        finally:
+            self.events.put(("building_preview", (gen, sig, ok, rings, total, shown, err)))
 
     def _refresh_preview(self):
         if self._preview_job is not None:
@@ -957,10 +1007,12 @@ class DownloaderApp(Layout, ctk.CTkFrame):
                     raise ValueError("请选择 SHP 文件。")
                 key = self._area_key()
                 if key != self.shape_id:
+                    self._shape_gen += 1
+                    gen = self._shape_gen
                     self.shape_id = key
                     self.shape_data = None
                     self.shape_error = "正在读取 SHP…"
-                    threading.Thread(target=self._load_shape, args=(key,), daemon=True).start()
+                    threading.Thread(target=self._load_shape, args=(key, gen), daemon=True).start()
                 if not self.shape_data:
                     raise ValueError(self.shape_error)
                 bounds, rings = self.shape_data
@@ -1019,8 +1071,17 @@ class DownloaderApp(Layout, ctk.CTkFrame):
         if self.running:
             return
         """切换研究区输入模式，并同步底图覆盖信息。"""
-        if value == "bbox":
+        if value != "shp":
+            self._shape_gen += 1
             self.shape_id = self.shape_data = None
+            self.shape_error = ""
+        if value != "polygon" and hasattr(self, "preview_canvas"):
+            if hasattr(self.preview_canvas, "cancel_draft"):
+                self.preview_canvas.cancel_draft()
+            if hasattr(self, "map_tools") and hasattr(self.preview_canvas, "mode"):
+                if self.preview_canvas.mode.get() == "多边形":
+                    self.map_tools.set("浏览")
+                    self.preview_canvas.set_mode("浏览")
         self.source_mode.set(value)
 
         self._update_source_state()
@@ -1325,6 +1386,10 @@ class DownloaderApp(Layout, ctk.CTkFrame):
     def _start_download(self) -> None:
         if self.running:
             return
+        if self._building_preview_active > 0:
+            self._write_log("建筑预览查询尚未结束，请稍候完成后再开始下载。")
+            messagebox.showinfo("请稍候", "建筑预览查询尚未结束，请稍候完成后再开始下载。", parent=self.master)
+            return
         try:
             plan = self._plan(True)
             command = [*plan.argv, "--progress-json"]
@@ -1426,18 +1491,22 @@ class DownloaderApp(Layout, ctk.CTkFrame):
             while True:
                 event, payload = self.events.get_nowait()
                 if event == "building_preview":
-                    gen, rings, total, shown, err = payload
-                    if gen != self._building_preview_gen:
-                        continue
-                    self._building_preview_busy = False
-                    if hasattr(self, "preview_buildings_btn") and not self.running:
+                    if len(payload) == 7:
+                        gen, sig, ok, rings, total, shown, err = payload
+                    else:
+                        gen, rings, total, shown, err = payload
+                        sig, ok = self._preview_signature(), not bool(err)
+                    self._building_preview_active = max(0, self._building_preview_active - 1)
+                    if hasattr(self, "preview_buildings_btn") and not self.running and self._building_preview_active == 0:
                         self.preview_buildings_btn.configure(state="normal", text="预览建筑")
-                    if err:
+                    if self.running or gen != self._building_preview_gen or sig != self._preview_signature():
+                        continue
+                    if not ok:
                         if hasattr(self, "preview_canvas") and hasattr(self.preview_canvas, "set_buildings"):
                             self.preview_canvas.set_buildings((), "")
                         if hasattr(self, "clear_buildings_btn"):
                             self.clear_buildings_btn.configure(state="disabled")
-                        self._write_log(f"建筑预览失败：{err}")
+                        self._write_log(f"建筑预览失败：{err or '未知错误'}")
                     else:
                         if total == 0:
                             note = "建筑预览：当前研究区暂无 OSM 建筑轮廓"
@@ -1451,9 +1520,13 @@ class DownloaderApp(Layout, ctk.CTkFrame):
                             self.clear_buildings_btn.configure(state="normal")
                         self._write_log(note)
                 elif event == "shape":
-                    key, result = payload
+                    if len(payload) == 3:
+                        gen, key, result = payload
+                    else:
+                        gen, (key, result) = self._shape_gen, payload
                     if (
                         not self.running
+                        and gen == self._shape_gen
                         and key == self.shape_id
                         and self.source_mode.get() == "shp"
                         and key[1] == self.shp_crs.get().strip()

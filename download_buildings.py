@@ -790,7 +790,7 @@ def convert_to_geojson(source: Iterable[dict[str, Any]], bbox: list[float], snap
         features = retained
     note = "Contains OSM building ways and multipolygon relations."
     if clip_geometry is not None:
-        note += " Features are clipped to the supplied study-area shapefile."
+        note += " Features are clipped to the supplied study-area geometry."
     return {"type": "FeatureCollection", "metadata": {"source": "OpenStreetMap contributors, via Overpass API", "licence": "ODbL 1.0", "crs": "EPSG:4326 (WGS 84)", "query_bbox_wgs84_south_west_north_east": bbox, "requested_osm_snapshot_utc": snapshot_date, "downloaded_at_utc": datetime.now(timezone.utc).isoformat(), "note": note, "diagnostics": diagnostics}, "features": features}
 
 
@@ -990,7 +990,7 @@ def main() -> int:
             raise ValueError("--timeout must be positive.")
         if args.shp:
             clip_geometry = load_study_area(args.shp, args.shp_crs)
-        elif args.polygon:
+        elif args.polygon is not None:
             clip_geometry = load_polygon_wkt(args.polygon)
         else:
             clip_geometry = None

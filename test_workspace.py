@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -717,3 +718,188 @@ class WorkspaceTests(unittest.TestCase):
         a._handle_events()
         a.preview_canvas.set_buildings.assert_called_once()
         self.assertIn("1 栋建筑", a.preview_canvas.set_buildings.call_args.args[1])
+
+    def test_preview_and_download_mutual_exclusion_and_error_recovery(self):
+        a = self.a
+        a.estimate = Mock()
+        a.preview_canvas = Mock()
+        a.preview_buildings_btn = Mock()
+        a.clear_buildings_btn = Mock()
+
+        # Preview active must block both building & basemap downloads, even after clearing display.
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_fetch(**kwargs):
+            started.set()
+            release.wait(3)
+            raise MemoryError()  # Empty str(exc) must report failure, never "empty result"
+
+        with (
+            patch.object(db, "fetch_and_convert", side_effect=slow_fetch),
+            patch.object(gui.messagebox, "showinfo") as info,
+            patch.object(gui.threading, "Thread", wraps=threading.Thread),
+        ):
+            a.preview_buildings()
+            self.assertTrue(started.wait(3))
+            self.assertTrue(a._building_preview_busy)
+            # Clearing display must NOT release the in-flight worker lock.
+            a.clear_building_preview()
+            self.assertTrue(a._building_preview_busy)
+            with patch.object(a, "_run_download") as run_dl:
+                a._start_download()
+                run_dl.assert_not_called()
+            with patch.object(a, "_run_basemap") as run_bm:
+                a._start_basemap_download()
+                run_bm.assert_not_called()
+            self.assertGreaterEqual(info.call_count, 2)
+            release.set()
+            # Drain until worker finishes and releases lock.
+            deadline = db.time.monotonic() + 3
+            while a._building_preview_busy and db.time.monotonic() < deadline:
+                a._handle_events()
+                db.time.sleep(0.01)
+            self.assertFalse(a._building_preview_busy)
+
+        # MemoryError() with matching gen must log failure with class name, never "暂无".
+        a._building_preview_gen = 9
+        sig = a._preview_signature()
+        a._building_preview_active = 1
+        a.events.put(("building_preview", (9, sig, False, (), 0, 0, "MemoryError")))
+        a._handle_events()
+        self.assertEqual(a._building_preview_active, 0)
+        self.assertIn("MemoryError", a._write_log.call_args.args[0])
+        self.assertNotIn("暂无", a._write_log.call_args.args[0])
+
+        # Thread.start failure must recover active count and button cleanly.
+        with patch.object(gui.threading.Thread, "start", side_effect=RuntimeError("no threads")):
+            a.preview_buildings()
+            a._handle_events()
+        self.assertEqual(a._building_preview_active, 0)
+        self.assertEqual(a.preview_buildings_btn.configure.call_args.kwargs["state"], "normal")
+
+        # Span cap must still block tile_size=0 over a huge area.
+        a.tile_size.set("0")
+        a.coordinates["北"].set("31.5")
+        a.preview_buildings()
+        self.assertIn("0.12°", a.estimate.configure.call_args.kwargs["text"])
+
+    def test_shp_switch_away_to_polygon_and_back_reloads_and_signature_tracks_endpoints(self):
+        path = self.root / "area.shp"
+        with shapefile.Writer(str(path)) as f:
+            f.field("id", "C")
+            f.poly([[(120.0, 30.0), (120.01, 30.0), (120.01, 30.01), (120.0, 30.01), (120.0, 30.0)]])
+            f.record("1")
+        path.with_suffix(".prj").write_text(db.CRS.from_epsg(4326).to_wkt(), encoding="utf-8")
+
+        a = self.a
+        a.estimate = Mock()
+        a.preview_canvas = Mock()
+        a.shp_path.set(str(path))
+        a._select_source("shp")
+        launches = []
+        with patch.object(gui.threading, "Thread", side_effect=lambda **kw: Mock(start=lambda: launches.append(kw))):
+            a._refresh_preview()
+            self.assertEqual(len(launches), 1)
+            first_key, first_gen = launches[0]["args"]
+            a._select_source("polygon")
+            # Deliver original SHP result while on polygon -> must be discarded.
+            a.events.put(("shape", (first_gen, first_key, ((30.0, 120.0, 30.01, 120.01), []))))
+            a._handle_events()
+            # Switching back to the same SHP must start a fresh load (count == 2).
+            a._select_source("shp")
+            a._refresh_preview()
+            self.assertEqual(len(launches), 2)
+
+        # Changing endpoints / cache_dir / refresh_cache must invalidate building preview signature.
+        a._select_source("bbox")
+        a._building_preview_key = a._preview_signature()
+        a.endpoints.set("https://example.invalid/api")
+        a._refresh_preview()
+        self.assertIsNone(a._building_preview_key)
+        # Stale callback with outdated signature must not paint.
+        old_sig = a._preview_signature()
+        a._building_preview_gen = 3
+        a._building_preview_active = 1
+        a.cache_dir.set("my_cache")
+        a.preview_canvas.set_buildings.reset_mock()
+        a.events.put(("building_preview", (3, old_sig, True, [(False, ((0, 0), (1, 0), (1, 1)))], 1, 1, "")))
+        a._handle_events()
+        a.preview_canvas.set_buildings.assert_not_called()
+
+    def test_polygon_double_click_right_drag_and_empty_cli_polygon(self):
+        # Double-click release must not append a stray point after polygon finishes; 1px right-drag must not undo.
+        from types import SimpleNamespace as NS
+
+        canvas = object.__new__(mv.Map)
+        canvas.select = Mock()
+        canvas.notice = Mock()
+        finished = []
+        canvas.select_polygon = lambda wkt, b, r: (finished.append(wkt), canvas.mode.set("浏览"))
+        canvas.mode = Mock()
+        mode_val = ["多边形"]
+        canvas.mode.get = lambda: mode_val[0]
+        canvas.mode.set = lambda v: mode_val.__setitem__(0, v)
+        canvas.locked = False
+        canvas.start = (0, 0)
+        canvas._right_origin = (0, 0)
+        canvas._pan_last = (0, 0)
+        canvas._action = "none"
+        canvas._right_dragged = False
+        canvas.draft_points = []
+        canvas._cursor_geo = None
+        canvas.view = mv.View(600, 400, (30.0, 120.0, 30.1, 120.1))
+        canvas.bounds = (30.0, 120.0, 30.1, 120.1)
+        canvas.rings = []
+        canvas.focus_set = Mock()
+        canvas.delete = Mock()
+        canvas.draw = Mock()
+        canvas.create_rectangle = Mock()
+
+        for x, y in [(100, 100), (220, 100), (220, 220)]:
+            ev = NS(x=x, y=y, state=0)
+            canvas.press(ev)
+            canvas.release(ev)
+        self.assertEqual(len(canvas.draft_points), 3)
+        # Right-drag 20 steps of 1px each must pan, NOT undo a vertex.
+        canvas.right_press(NS(x=300, y=200))
+        for step in range(1, 21):
+            canvas.right_drag(NS(x=300 + step, y=200))
+        canvas.right_release(NS(x=320, y=200))
+        self.assertEqual(len(canvas.draft_points), 3)
+        # Simulated Aqua Tk double-click sequence: press -> double_click -> release.
+        ev = NS(x=220, y=220, state=0)
+        canvas.press(ev)
+        canvas.double_click(ev)
+        canvas.release(ev)
+        self.assertEqual(len(finished), 1)
+        self.assertEqual(canvas.draft_points, [])
+
+        # Empty --polygon "" must exit cleanly with code 1, not TypeError.
+        with patch.object(sys, "argv", ["cli", "--polygon", "", "--output", str(self.root / "z.geojson")]):
+            with patch("builtins.print"):
+                self.assertEqual(db.main(), 1)
+        # Antimeridian polygon must be rejected.
+        with self.assertRaisesRegex(ValueError, "日界线"):
+            tm.polygon_wkt([(179.0, 10.0), (-179.0, 10.0), (-179.0, 12.0)])
+
+    def test_concurrent_tile_backoff_never_shrinks_and_preserves_blocked_reason(self):
+        layer = mv.Layer()
+        layer.set_source("osm")
+        with patch.object(mv.time, "time", return_value=100):
+            layer._record_error("osm", 600, False)  # 429 Retry-After: 600 -> 700
+            self.assertEqual(layer.resume, 700)
+            layer._record_error("osm", 30, False)  # concurrent OSError -> must NOT shrink to 130
+            self.assertEqual(layer.resume, 700)
+            layer._record_error("osm", 60, True)  # 403 blocked -> keeps 700 AND sets blocked
+            self.assertEqual(layer.resume, 700)
+            layer.set_source("esri")
+            self.assertEqual(layer.resume, 0)
+            self.assertFalse(layer.blocked)
+            layer.set_source("osm")
+            self.assertEqual(layer.resume, 700)
+            self.assertTrue(layer.blocked)
+            with patch.object(mv.time, "sleep"):
+                outcome = layer._fetch_one(layer.generation, ("osm", 12, 3418, 1680))
+            self.assertEqual(outcome, (None, "blocked"))
+        layer.close()

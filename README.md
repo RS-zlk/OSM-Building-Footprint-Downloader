@@ -41,7 +41,7 @@ pip install -e ".[gui,gpkg,basemap]"
 
 运行 `python gui.py`。通过 pip 安装 GUI 后也可运行 `osm-buildings-gui`。
 
-1. **研究区**　支持三种选区方式：① 按 WGS84 南、西、北、东输入或粘贴范围；② 在地图上默认左键直接平移、滚轮缩放，按住 `Shift+左键`（或右键拖拽）可随时框选矩形，或切到「多边形」工具用鼠标左键逐点绘制任意不规则多边形（右键撤销、双击或点起点闭合、Esc 取消，下载时按该多边形真实裁剪）；③ 导入 SHP 文件（灰虚线表示查询外框，蓝线显示实际边界和孔洞，缺 `.prj` 时在 `--shp-crs` 指定原始 CRS）。
+1. **研究区**　支持三种选区方式：① 按 WGS84 南、西、北、东输入或粘贴范围；② 在地图上默认左键直接平移、滚轮缩放，按住 `Shift+左键` 随时框选矩形（浏览/矩形模式下也支持右键拖拽框选），或切到「多边形」工具用鼠标左键逐点绘制任意不规则多边形（多边形模式下右键单击撤销、右键拖拽平移，双击或点起点闭合，Esc 取消，下载时按该多边形真实裁剪）；③ 导入 SHP 文件（灰虚线表示查询外框，蓝线显示实际边界和孔洞，缺 `.prj` 时在 `--shp-crs` 指定原始 CRS）。
 2. **建筑轮廓与矢量预览**　选择最新数据、相对日期或自定义 UTC 快照（`YYYY-MM-DD` 和 `HH:MM:SS`）。可点击地图下方「预览建筑」按需在底图上叠加预览即将下载的 OSM 建筑矢量轮廓（支持矩形、不规则多边形与 SHP 裁剪结果预览，单次预览上限 4 块以防触发公共接口限流）。高级选项包括分块、并发、缓存、请求时限、重试、类型、备用端点与原始 JSON 保存路径。复制 CLI 包含工作目录（多边形选区通过 `--polygon` 传递 WGS84 WKT，无需临时文件），Windows 使用 PowerShell。请勿分享含私有端点的命令。
 3. **影像底图**　与建筑任务共享范围（矩形、多边形外包框或 SHP 外包框）。TiffGetter 按外包框中心、半径、数据源与层级分别保存，半径超过 5,000 米时请缩小研究区。历史影像起止日期均填或均留空。旧版后端不支持取消。
 4. **地图预览**　默认离线。可用 `pip install -e ".[gui,preview]"` 安装 Pillow 后勾选“在线底图”，并在工具栏切换 WGS84 预览源（默认 **Esri 卫星影像**，可选 **OSM 街道(DE)**、**OpenTopoMap**、**OSM 主站(易受限)**）。开启后采用中心优先、有界并发拉取当前视口瓦片，与左侧 TiffGetter 影像下载独立；若某图源受限、处于高纬区域或离线，会自动降级为经纬网格并提示切换图源。
@@ -138,12 +138,12 @@ python tiffgetter_adapter.py --request req.json --result result.json --events ev
 
 ## 桌面打包（Windows / macOS）
 
-在项目根目录执行打包。如需内置底图支持，请安装包含 `basemap` 的依赖（`pip install -e ".[gui,gpkg,basemap,dev]"`）。
+在项目根目录执行打包。如需内置底图与在线地图预览支持，请安装包含 `basemap` 与 `preview` 的依赖（`pip install -e ".[gui,gpkg,basemap,preview,dev]"`）。
 
 **Windows（生成 `.exe`）**：
 
 ```powershell
-python -m pip install -e ".[gui,gpkg,basemap,dev]"
+python -m pip install -e ".[gui,gpkg,basemap,preview,dev]"
 python -m PyInstaller packaging/osm_buildings_cli.spec --noconfirm --distpath build/exe --workpath build/pyinstaller
 python -m PyInstaller packaging/osm_buildings_gui.spec --noconfirm --distpath build/exe --workpath build/pyinstaller
 ```
@@ -153,7 +153,7 @@ python -m PyInstaller packaging/osm_buildings_gui.spec --noconfirm --distpath bu
 **macOS（生成 `.app` 与 `.dmg`）**：
 
 ```bash
-python -m pip install -e ".[gui,gpkg,basemap,dev]"
+python -m pip install -e ".[gui,gpkg,basemap,preview,dev]"
 PYTHON=python bash packaging/build_dmg.sh
 ```
 
