@@ -1498,12 +1498,13 @@ class DownloaderApp(Layout, ctk.CTkFrame):
                     else:
                         gen, rings, total, shown, err = payload
                         sig, ok = self._preview_signature(), not bool(err)
-                    if self._building_preview_task_id is None or gen == self._building_preview_task_id:
+                    matched_task = self._building_preview_task_id is None or gen == self._building_preview_task_id
+                    if matched_task:
                         self._building_preview_task_id = None
                         self._building_preview_active = max(0, self._building_preview_active - 1)
                     if hasattr(self, "preview_buildings_btn") and not self.running and self._building_preview_active == 0:
                         self.preview_buildings_btn.configure(state="normal", text="预览建筑")
-                    if self.running or gen != self._building_preview_gen or sig != self._preview_signature():
+                    if not matched_task or self.running or gen != self._building_preview_gen or sig != self._preview_signature():
                         continue
                     if not ok:
                         if hasattr(self, "preview_canvas") and hasattr(self.preview_canvas, "set_buildings"):

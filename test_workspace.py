@@ -690,8 +690,8 @@ class WorkspaceTests(unittest.TestCase):
                     "geometry": {
                         "type": "Polygon",
                         "coordinates": [
-                            [[120.48, 30.74], [120.481, 30.74], [120.481, 30.741], [120.48, 30.74]],
-                            [[120.4802, 30.7402], [120.4804, 30.7402], [120.4804, 30.7404], [120.4802, 30.7402]],
+                            [[120.48, 30.74], [120.481, 30.74], [120.481, 30.741], [120.48, 30.741], [120.48, 30.74]],
+                            [[120.4802, 30.7402], [120.4804, 30.7402], [120.4804, 30.7404], [120.4802, 30.7404], [120.4802, 30.7402]],
                         ],
                     },
                 }
@@ -967,12 +967,121 @@ class WorkspaceTests(unittest.TestCase):
             self.assertFalse(layer.worker.is_alive())
 
         # Polish checks: 30.0 -> 30.12 span tolerance, strict max_points_per_ring=200, forged event cannot unlock active task.
+        import math as _math
         for npts in (201, 399, 400, 1000):
-            ring = [[120.0 + i * 1e-4, 30.0] for i in range(npts - 1)] + [[120.0, 30.0]]
-            out_rings, _, _ = mv.extract_building_rings(
+            angles = [2 * _math.pi * i / (npts - 1) for i in range(npts - 1)]
+            ring = [[120.0 + 0.001 * _math.cos(t), 30.0 + 0.001 * _math.sin(t)] for t in angles]
+            ring.append(ring[0])
+            out_rings, total, shown = mv.extract_building_rings(
                 {"features": [{"geometry": {"type": "Polygon", "coordinates": [ring]}}]}, max_points_per_ring=200
             )
+            self.assertEqual((total, shown), (1, 1))
             self.assertLessEqual(len(out_rings[0][1]), 200)
+            self.assertTrue(db.Polygon(out_rings[0][1]).is_valid)
+
+        # Concave L-shape (401 pts with dense top edge) must stay topologically valid after simplification.
+        dense_top = [[120.0 + 0.0002 * i / 390, 30.0004] for i in range(391)]
+        l_ring = [
+            [120.0, 30.0],
+            [120.0006, 30.0],
+            [120.0006, 30.0002],
+            [120.0002, 30.0002],
+            *reversed(dense_top),
+            [120.0, 30.0],
+        ]
+        self.assertTrue(db.Polygon(l_ring).is_valid)
+        l_rings, l_total, l_shown = mv.extract_building_rings(
+            {"features": [{"geometry": {"type": "Polygon", "coordinates": [l_ring]}}]}, max_points_per_ring=200
+        )
+        self.assertEqual((l_total, l_shown), (1, 1))
+        self.assertLessEqual(len(l_rings[0][1]), 200)
+        self.assertTrue(db.Polygon(l_rings[0][1]).is_valid)
+
+        # Atomic per-building point budget: never drop a hole on the last building, and shown == exact drawn count!
+        holed_feat = {
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [
+                    [[120.0, 30.0], [120.004, 30.0], [120.004, 30.004], [120.0, 30.004], [120.0, 30.0]],
+                    [[120.001, 30.001], [120.003, 30.001], [120.003, 30.003], [120.001, 30.003], [120.001, 30.001]],
+                ],
+            }
+        }
+        # Each holed feature uses 10 points (5 outer + 5 inner). Budget 25 allows exactly 2 full buildings (20 pts), NOT 2.5!
+        b_rings, b_total, b_shown = mv.extract_building_rings({"features": [holed_feat] * 5}, max_total_points=25)
+        self.assertEqual((b_total, b_shown), (5, 2))
+        self.assertEqual(len(b_rings), 4)
+        self.assertEqual(sum(1 for hole, _ in b_rings if hole), 2)
+
+        # Cross-generation concurrency cap: 4->1 NEVER launches a 5th concurrent request; 1->4 NEVER stalls scheduler!
+        cap_layer = mv.Layer()
+        cap_layer.set_source("esri")
+        active_now = 0
+        peak_active = 0
+        active_lock = threading.Lock()
+        first_four = threading.Barrier(4)
+        unblock_old = threading.Event()
+        fifth_entered = threading.Event()
+
+        def cap_fetch(key):
+            nonlocal active_now, peak_active
+            with active_lock:
+                active_now += 1
+                peak_active = max(peak_active, active_now)
+            try:
+                if key[2] < 4:
+                    first_four.wait(3)
+                    unblock_old.wait(3)
+                else:
+                    fifth_entered.set()
+                return object()
+            finally:
+                with active_lock:
+                    active_now -= 1
+
+        with patch.object(mv, "fetch_tile", side_effect=cap_fetch), patch.object(mv.time, "sleep"):
+            cap_layer.request([("esri", 15, i, 0) for i in range(4)])
+            # Wait until all 4 slots are occupied.
+            deadline = db.time.monotonic() + 3
+            while peak_active < 4 and db.time.monotonic() < deadline:
+                db.time.sleep(0.01)
+            # Switch to 1 new tile while all 4 old slots are occupied -> must NOT exceed 4 concurrent!
+            cap_layer.request([("esri", 15, 99, 0)])
+            self.assertFalse(fifth_entered.wait(0.2))
+            self.assertEqual(peak_active, 4)
+            unblock_old.set()
+            self.assertTrue(fifth_entered.wait(2.0))
+            cap_layer.close()
+            cap_layer.worker.join(timeout=2.0)
+            self.assertFalse(cap_layer.worker.is_alive())
+
+        # Reverse 1->4: blocking 1 tile must NOT prevent 3 more slots from starting immediately on switch!
+        rev_layer = mv.Layer()
+        rev_layer.set_source("esri")
+        one_entered = threading.Event()
+        unblock_one = threading.Event()
+        new_entered = []
+        new_event = threading.Event()
+
+        def rev_fetch(key):
+            if key[2] == 0:
+                one_entered.set()
+                unblock_one.wait(3)
+                return object()
+            new_entered.append(key[2])
+            if len(new_entered) >= 3:
+                new_event.set()
+            return object()
+
+        with patch.object(mv, "fetch_tile", side_effect=rev_fetch), patch.object(mv.time, "sleep"):
+            rev_layer.request([("esri", 15, 0, 0)])
+            self.assertTrue(one_entered.wait(2.0))
+            rev_layer.request([("esri", 15, i, 0) for i in range(1, 5)])
+            self.assertTrue(new_event.wait(2.0))
+            rev_layer.close()
+            unblock_one.set()
+            rev_layer.worker.join(timeout=2.0)
+            self.assertFalse(rev_layer.worker.is_alive())
 
         a._select_source("bbox")
         a.tile_size.set("0.06")

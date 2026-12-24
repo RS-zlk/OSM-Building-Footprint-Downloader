@@ -14,6 +14,7 @@ from functools import lru_cache
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import customtkinter as ctk
+from shapely.geometry import shape as shapely_shape
 import download_buildings as db
 from task_model import parse_box, polygon_wkt
 
@@ -159,30 +160,74 @@ def tile_url(source, z, x, y):
     return f"{source}/{z}/{x}/{y}.png"
 
 
+def _polygon_rings_within_budget(geom, max_points_per_ring):
+    """Return validated (is_hole, coords) rings for a Polygon/MultiPolygon with topology-preserving simplification."""
+    parts = [geom] if geom.geom_type == "Polygon" else list(geom.geoms) if geom.geom_type == "MultiPolygon" else []
+    if not parts:
+        return None
+    w, s, e, n = geom.bounds
+    span = max(e - w, n - s, 1e-9)
+
+    def collect(polygons):
+        out = []
+        for poly in polygons:
+            if poly.is_empty or not poly.is_valid:
+                return None
+            ext = tuple((pt[0], pt[1]) for pt in poly.exterior.coords)
+            if len(ext) < 4 or len(ext) > max_points_per_ring:
+                return None
+            out.append((False, ext))
+            for interior in poly.interiors:
+                hole = tuple((pt[0], pt[1]) for pt in interior.coords)
+                if len(hole) < 4 or len(hole) > max_points_per_ring:
+                    return None
+                out.append((True, hole))
+        return out
+
+    direct = collect(parts)
+    if direct is not None:
+        return direct
+    for factor in (1e-4, 5e-4, 2e-3, 1e-2, 5e-2, 2e-1):
+        simplified = geom.simplify(span * factor, preserve_topology=True)
+        sparts = (
+            [simplified]
+            if simplified.geom_type == "Polygon"
+            else list(simplified.geoms)
+            if simplified.geom_type == "MultiPolygon"
+            else []
+        )
+        candidate = collect(sparts)
+        if candidate is not None:
+            return candidate
+    return None
+
+
 def extract_building_rings(geojson, max_features=3000, max_points_per_ring=200, max_total_points=120_000):
-    """Extract drawable (is_hole, coords) rings from a GeoJSON FeatureCollection."""
+    """Extract complete drawable (is_hole, coords) rings with atomic per-building point budgeting."""
     features = geojson.get("features") or []
     total = len(features)
-    shown = min(total, max_features)
     rings = []
+    shown = 0
     used_points = 0
-    for feature in features[:shown]:
-        geom = feature.get("geometry") or {}
-        gtype = geom.get("type")
-        coords = geom.get("coordinates") or []
-        polygons = [coords] if gtype == "Polygon" else coords if gtype == "MultiPolygon" else []
-        for poly in polygons:
-            for index, ring in enumerate(poly):
-                if len(ring) >= 3:
-                    if len(ring) > max_points_per_ring and max_points_per_ring >= 4:
-                        budget = max_points_per_ring - 1
-                        last_idx = len(ring) - 1
-                        indices = [int(i * last_idx / budget) for i in range(budget)]
-                        ring = [ring[i] for i in indices] + [ring[-1]]
-                    if used_points + len(ring) > max_total_points:
-                        return rings, total, shown
-                    used_points += len(ring)
-                    rings.append((index > 0, tuple((pt[0], pt[1]) for pt in ring)))
+    for feature in features[:max_features]:
+        raw_geom = feature.get("geometry")
+        if not raw_geom:
+            continue
+        try:
+            geom = shapely_shape(raw_geom)
+        except Exception:
+            continue
+        if geom.is_empty or geom.geom_type not in {"Polygon", "MultiPolygon"}:
+            continue
+        feat_rings = _polygon_rings_within_budget(geom, max_points_per_ring)
+        if not feat_rings:
+            continue
+        feat_points = sum(len(coords) for _, coords in feat_rings)
+        if used_points + feat_points > max_total_points:
+            break
+        rings.extend(feat_rings)
+        used_points += feat_points
+        shown += 1
     return rings, total, shown
 
 
@@ -319,75 +364,80 @@ class Layer:
         return (key, img)
 
     def run(self):
-        # The scheduler thread exclusively owns pool submission and shutdown to avoid shutdown/submit races.
+        # Single scheduler thread owns the 4-worker pool and strictly bounds total in-flight futures <= 4 across generations.
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        in_flight = {}
+        current_gen = None
+        current_iter = iter(())
+        current_aborted = False
         try:
             while True:
-                item = self.pending.get()
-                if item is None:
-                    break
-                generation, keys = item
                 with self._lock:
                     if self._closed:
                         break
-                    if generation != self.generation:
-                        continue
-                if len(keys) <= 1:
-                    for key in keys:
-                        outcome = self._fetch_one(generation, key)
-                        if outcome is not None:
-                            self.results.put((generation, outcome[0], outcome[1]))
-                    continue
-                # Rolling window of at most 4 in-flight futures; exit old batch immediately on close or generation change.
-                it = iter(keys)
-                in_flight = set()
-                aborted = False
-
-                def refill():
-                    while len(in_flight) < 4 and not aborted:
-                        with self._lock:
-                            if self._closed or generation != self.generation:
-                                return
-                        try:
-                            nxt = next(it)
-                        except StopIteration:
-                            return
-                        in_flight.add(pool.submit(self._fetch_one, generation, nxt))
-
-                refill()
-                while in_flight:
+                if not in_flight and current_gen is None:
+                    item = self.pending.get()
+                    if item is None:
+                        break
+                    gen, keys = item
                     with self._lock:
-                        stop = self._closed or generation != self.generation
-                    if stop:
-                        for f in in_flight:
-                            f.cancel()
+                        if self._closed:
+                            break
+                        if gen != self.generation:
+                            continue
+                    current_gen = gen
+                    current_iter = iter(keys)
+                    current_aborted = False
+                else:
+                    try:
+                        item = self.pending.get_nowait()
+                    except queue.Empty:
+                        item = False
+                    if item is None:
                         break
-                    done, in_flight = concurrent.futures.wait(
-                        in_flight, timeout=0.05, return_when=concurrent.futures.FIRST_COMPLETED
-                    )
-                    for future in done:
-                        if future.cancelled():
-                            continue
-                        outcome = future.result()
-                        if outcome is None:
-                            continue
+                    if item is not False:
+                        gen, keys = item
                         with self._lock:
-                            stale = self._closed or generation != self.generation
-                        if stale:
-                            aborted = True
-                            continue
-                        self.results.put((generation, outcome[0], outcome[1]))
-                        if outcome[0] is None:
-                            aborted = True
-                    if aborted:
-                        for f in in_flight:
-                            f.cancel()
+                            if self._closed:
+                                break
+                            if gen == self.generation:
+                                current_gen = gen
+                                current_iter = iter(keys)
+                                current_aborted = False
+                while current_gen is not None and not current_aborted and len(in_flight) < 4:
+                    with self._lock:
+                        if self._closed or current_gen != self.generation:
+                            current_gen = None
+                            break
+                    try:
+                        nxt = next(current_iter)
+                    except StopIteration:
+                        current_gen = None
                         break
-                    refill()
-                with self._lock:
-                    if self._closed:
-                        break
+                    in_flight[pool.submit(self._fetch_one, current_gen, nxt)] = current_gen
+                if not in_flight:
+                    continue
+                done, _ = concurrent.futures.wait(
+                    list(in_flight), timeout=0.05, return_when=concurrent.futures.FIRST_COMPLETED
+                )
+                for future in done:
+                    fgen = in_flight.pop(future, None)
+                    if future.cancelled():
+                        continue
+                    outcome = future.result()
+                    if outcome is None:
+                        continue
+                    with self._lock:
+                        active = not self._closed and fgen == self.generation
+                    if not active:
+                        continue
+                    self.results.put((fgen, outcome[0], outcome[1]))
+                    if outcome[0] is None and fgen == current_gen:
+                        current_aborted = True
+                        current_gen = None
         finally:
+            for future in list(in_flight):
+                future.cancel()
             pool.shutdown(wait=False, cancel_futures=True)
 
     def drain(self):
