@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "osm-building-downloader"
-version = "2.1.0"
+version = "2.2.0"
 description = "从 Overpass API 下载 OSM 建筑轮廓并导出为 GeoJSON、Shapefile 或 GeoPackage 的命令行与桌面工具"
 readme = "README.md"
 requires-python = ">=3.10"

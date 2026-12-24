@@ -65,7 +65,7 @@ DEFAULT_ENDPOINTS = (
     "https://overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
 )
-USER_AGENT = "osm-building-downloader/2.1 (local data export)"
+USER_AGENT = "osm-building-downloader/2.2 (local data export)"
 # 丢弃与过滤诊断项的固定顺序，保证 CLI 摘要与元数据输出稳定
 DIAGNOSTIC_KEYS = ("invalid_geometry", "incomplete_relation", "non_polygon", "duplicate_member_way", "unsupported_element", "filtered_elements")
 MAX_RETRY_AFTER_SECONDS = 120

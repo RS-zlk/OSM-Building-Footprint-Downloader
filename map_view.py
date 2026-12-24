@@ -24,7 +24,7 @@ except ImportError:
     Image = None
 
 LIMIT = 85.0511287798066
-USER_AGENT = "OSM-Building-Footprint-Downloader/2.1 (+https://github.com/RS-zlk/OSM-Building-Footprint-Downloader)"
+USER_AGENT = "OSM-Building-Footprint-Downloader/2.2 (+https://github.com/RS-zlk/OSM-Building-Footprint-Downloader)"
 
 
 @dataclass(frozen=True)

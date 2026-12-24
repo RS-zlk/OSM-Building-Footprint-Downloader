@@ -166,8 +166,8 @@ if sys.platform == "darwin":
         bundle_identifier="io.github.rs-zlk.osm-building-downloader",
         info_plist={
             "CFBundleDisplayName": "OSM 建筑轮廓下载器",
-            "CFBundleShortVersionString": "2.1.0",
-            "CFBundleVersion": "2.1.0",
+            "CFBundleShortVersionString": "2.2.0",
+            "CFBundleVersion": "2.2.0",
             "NSHighResolutionCapable": True,
         },
     )
