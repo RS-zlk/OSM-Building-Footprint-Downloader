@@ -903,3 +903,89 @@ class WorkspaceTests(unittest.TestCase):
                 outcome = layer._fetch_one(layer.generation, ("osm", 12, 3418, 1680))
             self.assertEqual(outcome, (None, "blocked"))
         layer.close()
+
+    def test_map_direct_polygon_completion_reloads_shp_and_scheduler_closes_cleanly(self):
+        # Blocker 1 regression: SHP load in flight -> map finishes polygon via set_polygon() -> old SHP event -> back to SHP reloads!
+        path = self.root / "direct.shp"
+        with shapefile.Writer(str(path)) as f:
+            f.field("id", "C")
+            f.poly([[(120.0, 30.0), (120.01, 30.0), (120.01, 30.01), (120.0, 30.01), (120.0, 30.0)]])
+            f.record("1")
+        path.with_suffix(".prj").write_text(db.CRS.from_epsg(4326).to_wkt(), encoding="utf-8")
+
+        a = self.a
+        a.estimate = Mock()
+        a.preview_canvas = Mock()
+        a.shp_path.set(str(path))
+        a._select_source("shp")
+        launches = []
+        with patch.object(gui.threading, "Thread", side_effect=lambda **kw: Mock(start=lambda: launches.append(kw))):
+            a._refresh_preview()
+            self.assertEqual(len(launches), 1)
+            first_key, first_gen = launches[0]["args"]
+            wkt, pbounds, prings = tm.polygon_wkt([(120.0, 30.0), (120.02, 30.0), (120.0, 30.02)])
+            # Direct map callback (NOT sidebar switch!)
+            a.set_polygon(wkt, pbounds, prings)
+            # Deliver original SHP result while on polygon -> must be discarded.
+            a.events.put(("shape", (first_gen, first_key, ((30.0, 120.0, 30.01, 120.01), []))))
+            a._handle_events()
+            # Return to the same SHP via sidebar -> MUST start a fresh 2nd load!
+            a._select_source("shp")
+            a._refresh_preview()
+            self.assertEqual(len(launches), 2)
+
+        # Blocker 2 regression: 4 barrier-synced OSM requests (1 fails, 3 block) -> switch to Esri -> close with queued futures -> worker exits!
+        layer = mv.Layer()
+        layer.set_source("osm")
+        osm_barrier = threading.Barrier(4)
+        release = threading.Event()
+        esri_entered = threading.Event()
+
+        def fake_fetch(key):
+            if key[0] == "osm":
+                osm_barrier.wait(3)
+                if key[2] == 0:
+                    raise OSError("boom")
+                release.wait(3)
+                return object()
+            esri_entered.set()
+            release.wait(3)
+            return object()
+
+        with patch.object(mv, "fetch_tile", side_effect=fake_fetch), patch.object(mv.time, "sleep"):
+            layer.request([("osm", 12, i, 0) for i in range(4)])
+            # Wait until OSM fails and queues offline result.
+            deadline = db.time.monotonic() + 3
+            while layer.results.empty() and db.time.monotonic() < deadline:
+                db.time.sleep(0.01)
+            layer.set_source("esri")
+            layer.request([("esri", 12, i, 0) for i in range(4)])
+            self.assertTrue(esri_entered.wait(3))
+            layer.close()
+            release.set()
+            layer.worker.join(timeout=2.0)
+            self.assertFalse(layer.worker.is_alive())
+
+        # Polish checks: 30.0 -> 30.12 span tolerance, strict max_points_per_ring=200, forged event cannot unlock active task.
+        for npts in (201, 399, 400, 1000):
+            ring = [[120.0 + i * 1e-4, 30.0] for i in range(npts - 1)] + [[120.0, 30.0]]
+            out_rings, _, _ = mv.extract_building_rings(
+                {"features": [{"geometry": {"type": "Polygon", "coordinates": [ring]}}]}, max_points_per_ring=200
+            )
+            self.assertLessEqual(len(out_rings[0][1]), 200)
+
+        a._select_source("bbox")
+        a.tile_size.set("0.06")
+        for var, val in zip(a.coordinates.values(), ("30.0", "120.0", "30.12", "120.12")):
+            var.set(val)
+        with patch.object(gui.threading, "Thread", side_effect=lambda **kw: Mock(start=lambda: None)):
+            a.preview_buildings()
+        self.assertEqual(a._building_preview_active, 1)
+        active_id = a._building_preview_task_id
+        # Forged event with different gen must NOT decrement active count!
+        a.events.put(("building_preview", (active_id - 1, a._preview_signature(), False, (), 0, 0, "forged")))
+        a._handle_events()
+        self.assertEqual(a._building_preview_active, 1)
+        a.events.put(("building_preview", (active_id, a._preview_signature(), True, (), 0, 0, "")))
+        a._handle_events()
+        self.assertEqual(a._building_preview_active, 0)

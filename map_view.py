@@ -159,12 +159,13 @@ def tile_url(source, z, x, y):
     return f"{source}/{z}/{x}/{y}.png"
 
 
-def extract_building_rings(geojson, max_features=3000, max_points_per_ring=200):
+def extract_building_rings(geojson, max_features=3000, max_points_per_ring=200, max_total_points=120_000):
     """Extract drawable (is_hole, coords) rings from a GeoJSON FeatureCollection."""
     features = geojson.get("features") or []
     total = len(features)
     shown = min(total, max_features)
     rings = []
+    used_points = 0
     for feature in features[:shown]:
         geom = feature.get("geometry") or {}
         gtype = geom.get("type")
@@ -173,12 +174,14 @@ def extract_building_rings(geojson, max_features=3000, max_points_per_ring=200):
         for poly in polygons:
             for index, ring in enumerate(poly):
                 if len(ring) >= 3:
-                    if len(ring) > max_points_per_ring:
-                        step = max(1, len(ring) // max_points_per_ring)
-                        sampled = ring[::step]
-                        if sampled[-1] != ring[-1]:
-                            sampled = [*sampled, ring[-1]]
-                        ring = sampled
+                    if len(ring) > max_points_per_ring and max_points_per_ring >= 4:
+                        budget = max_points_per_ring - 1
+                        last_idx = len(ring) - 1
+                        indices = [int(i * last_idx / budget) for i in range(budget)]
+                        ring = [ring[i] for i in indices] + [ring[-1]]
+                    if used_points + len(ring) > max_total_points:
+                        return rings, total, shown
+                    used_points += len(ring)
                     rings.append((index > 0, tuple((pt[0], pt[1]) for pt in ring)))
     return rings, total, shown
 
@@ -231,8 +234,6 @@ class Layer:
                 return
             self._closed = True
             self.generation += 1
-            pool = self._pool
-            self._pool = None
         try:
             self.pending.get_nowait()
         except queue.Empty:
@@ -241,8 +242,6 @@ class Layer:
             self.pending.put_nowait(None)
         except queue.Full:
             pass
-        if pool is not None:
-            pool.shutdown(wait=False, cancel_futures=True)
 
     def request(self, keys):
         with self._lock:
@@ -320,25 +319,26 @@ class Layer:
         return (key, img)
 
     def run(self):
+        # The scheduler thread exclusively owns pool submission and shutdown to avoid shutdown/submit races.
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
-        with self._lock:
-            if self._closed:
-                pool.shutdown(wait=False, cancel_futures=True)
-                return
-            self._pool = pool
         try:
             while True:
                 item = self.pending.get()
                 if item is None:
                     break
                 generation, keys = item
+                with self._lock:
+                    if self._closed:
+                        break
+                    if generation != self.generation:
+                        continue
                 if len(keys) <= 1:
                     for key in keys:
                         outcome = self._fetch_one(generation, key)
                         if outcome is not None:
                             self.results.put((generation, outcome[0], outcome[1]))
                     continue
-                # Rolling window of at most 4 in-flight futures to avoid queueing an entire stale batch.
+                # Rolling window of at most 4 in-flight futures; exit old batch immediately on close or generation change.
                 it = iter(keys)
                 in_flight = set()
                 aborted = False
@@ -356,10 +356,18 @@ class Layer:
 
                 refill()
                 while in_flight:
+                    with self._lock:
+                        stop = self._closed or generation != self.generation
+                    if stop:
+                        for f in in_flight:
+                            f.cancel()
+                        break
                     done, in_flight = concurrent.futures.wait(
-                        in_flight, return_when=concurrent.futures.FIRST_COMPLETED
+                        in_flight, timeout=0.05, return_when=concurrent.futures.FIRST_COMPLETED
                     )
                     for future in done:
+                        if future.cancelled():
+                            continue
                         outcome = future.result()
                         if outcome is None:
                             continue
@@ -376,10 +384,10 @@ class Layer:
                             f.cancel()
                         break
                     refill()
+                with self._lock:
+                    if self._closed:
+                        break
         finally:
-            with self._lock:
-                if self._pool is pool:
-                    self._pool = None
             pool.shutdown(wait=False, cancel_futures=True)
 
     def drain(self):

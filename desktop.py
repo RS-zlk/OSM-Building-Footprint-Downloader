@@ -353,8 +353,7 @@ class Layout:
             return
         self.polygon_wkt.set(wkt)
         self.polygon_data = (bounds, rings)
-        self.source_mode.set("polygon")
-        self._update_source_state()
+        self._select_source("polygon")
         if hasattr(self, "map_tools"):
             self.map_tools.set("浏览")
             self.preview_canvas.set_mode("浏览")
@@ -364,8 +363,6 @@ class Layout:
             self.polygon_status.configure(text=f"已绘制 {count} 边形 · {s:.4f}–{n:.4f}°N, {w:.4f}–{e:.4f}°E")
         self._write_log(f"已绘制多边形研究区（{count} 个顶点）· 查询外框 {bounds}")
         self._clear_building_preview_silent()
-        self._schedule_preview()
-        self._update_basemap_summary()
 
     def clear_polygon(self):
         if self.running:

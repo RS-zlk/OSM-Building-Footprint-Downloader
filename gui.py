@@ -400,6 +400,7 @@ class DownloaderApp(Layout, ctk.CTkFrame):
         self.polygon_data: tuple[tuple[float, float, float, float], list[Any]] | None = None
         self._building_preview_gen = 0
         self._building_preview_active = 0
+        self._building_preview_task_id: int | None = None
         self._building_preview_key: Any = None
         for name, value in dict(
             max_tiles="2000", jobs="1", timeout="120", deadline="0", shp_crs="", cache_dir="", refresh_cache="0", save_raw=""
@@ -899,7 +900,7 @@ class DownloaderApp(Layout, ctk.CTkFrame):
             if tiles_count > 4:
                 raise ValueError(f"当前研究区预计 {tiles_count} 块，建筑预览上限为 4 块，请缩小范围后再预览（正式下载不受限）。")
             south, west, north, east = plan.bounds
-            if (north - south) > 0.12 or (east - west) > 0.12:
+            if (north - south) > 0.12 + 1e-12 or (east - west) > 0.12 + 1e-12:
                 raise ValueError("当前研究区跨度超过 0.12°，超出建筑预览安全范围，请缩小范围后再预览（正式下载不受限）。")
             snapshot_date = self._snapshot_value() or None
             mode = self.source_mode.get()
@@ -924,6 +925,7 @@ class DownloaderApp(Layout, ctk.CTkFrame):
         gen = self._building_preview_gen
         sig = self._preview_signature()
         self._building_preview_active += 1
+        self._building_preview_task_id = gen
         self._building_preview_key = sig
         if hasattr(self, "preview_buildings_btn"):
             self.preview_buildings_btn.configure(state="disabled", text="查询中…")
@@ -1496,7 +1498,9 @@ class DownloaderApp(Layout, ctk.CTkFrame):
                     else:
                         gen, rings, total, shown, err = payload
                         sig, ok = self._preview_signature(), not bool(err)
-                    self._building_preview_active = max(0, self._building_preview_active - 1)
+                    if self._building_preview_task_id is None or gen == self._building_preview_task_id:
+                        self._building_preview_task_id = None
+                        self._building_preview_active = max(0, self._building_preview_active - 1)
                     if hasattr(self, "preview_buildings_btn") and not self.running and self._building_preview_active == 0:
                         self.preview_buildings_btn.configure(state="normal", text="预览建筑")
                     if self.running or gen != self._building_preview_gen or sig != self._preview_signature():
