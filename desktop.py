@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox
+from typing import TYPE_CHECKING, Any
 import customtkinter as c
 from task_model import save_theme, parse_box
 from map_view import DEFAULT_SOURCE, Image, Map, PREVIEW_SOURCES
@@ -32,6 +33,13 @@ class TaskFooter:
 
 
 class Layout:
+    if TYPE_CHECKING:
+        _active_page: str
+        result_path: Path | None
+        polygon_data: tuple[tuple[float, float, float, float], list[Any]] | None
+
+        def __getattr__(self, name: str) -> Any: ...
+
     def row(self, parent, pad=4):
         bar = c.CTkFrame(parent, fg_color="transparent", height=1)
         bar.pack(fill="x", padx=12, pady=pad)

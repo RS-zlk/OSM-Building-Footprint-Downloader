@@ -385,7 +385,7 @@ class DownloaderApp(Layout, ctk.CTkFrame):
         self.process: subprocess.Popen[str] | None = None
         self._basemap_cancel: Any = None
         self._last_basemap_dir: Path | None = None
-        self.task_states = {}
+        self.task_states: dict[str, Any] = {}
         self._pages: dict[str, ctk.CTkFrame] = {}
         self._active_page = "buildings"
         self._basemap_infos: dict[str, Any] = {}
@@ -1023,7 +1023,7 @@ class DownloaderApp(Layout, ctk.CTkFrame):
                     raise ValueError("请在右侧地图左键逐点绘制多边形，双击或点起点闭合。")
                 bounds, rings = self.polygon_data
             else:
-                bounds, rings = parse_box([v.get() for v in self.coordinates.values()]), ()
+                bounds, rings = parse_box([v.get() for v in self.coordinates.values()]), []
         except (ValueError, OSError) as exc:
             self._update_basemap_summary()
             self.preview_canvas.area(None)

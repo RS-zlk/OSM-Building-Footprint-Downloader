@@ -11,6 +11,7 @@ import tkinter as tk
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
+from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import customtkinter as ctk
@@ -18,10 +19,13 @@ from shapely.geometry import shape as shapely_shape
 import download_buildings as db
 from task_model import parse_box, polygon_wkt
 
+Image: Any
+ImageTk: Any
 try:
     from PIL import Image, ImageTk
 except ImportError:
     Image = None
+    ImageTk = None
 
 LIMIT = 85.0511287798066
 USER_AGENT = "OSM-Building-Footprint-Downloader/2.2 (+https://github.com/RS-zlk/OSM-Building-Footprint-Downloader)"
@@ -249,20 +253,20 @@ class Layer:
     """Rate-limited bounded concurrent tile loader with per-source backoff and clean shutdown."""
 
     def __init__(self):
-        self.cache = {}
-        self.pending = queue.Queue(maxsize=1)
-        self.results = queue.Queue()
+        self.cache: dict[Any, Any] = {}
+        self.pending: queue.Queue[Any] = queue.Queue(maxsize=1)
+        self.results: queue.Queue[Any] = queue.Queue()
         self._lock = threading.Lock()
         self.generation = 0
-        self.resume = 0
-        self._source_resume = {}
-        self._source_reason = {}
+        self.resume: float = 0.0
+        self._source_resume: dict[str, float] = {}
+        self._source_reason: dict[str, str] = {}
         self._active_source = ""
         self.offline = False
         self.blocked = False
         self._closed = False
         self._pool = None
-        self.worker = None
+        self.worker: threading.Thread | None = None
 
     def set_source(self, source):
         with self._lock:
@@ -343,15 +347,15 @@ class Layer:
             img = fetch_tile(key)
         except Exception as exc:
             is_blocked = isinstance(exc, TileBlockedError) or (isinstance(exc, HTTPError) and exc.code == 403)
-            delay = 60 if is_blocked else 30
+            delay: float = 60.0 if is_blocked else 30.0
             if isinstance(exc, HTTPError) and exc.code == 429:
-                retry = (exc.headers or {}).get("Retry-After", "60")
+                retry = exc.headers.get("Retry-After", "60") if exc.headers is not None else "60"
                 try:
                     delay = max(
-                        60, int(retry) if retry.isdigit() else parsedate_to_datetime(retry).timestamp() - time.time()
+                        60.0, int(retry) if retry.isdigit() else parsedate_to_datetime(retry).timestamp() - time.time()
                     )
                 except (ValueError, TypeError, OverflowError):
-                    delay = 60
+                    delay = 60.0
             # Always record backoff even if viewport generation changed, so server limits are respected.
             reason = self._record_error(src, delay, is_blocked)
             with self._lock:
@@ -366,9 +370,9 @@ class Layer:
     def run(self):
         # Single scheduler thread owns the 4-worker pool and strictly bounds total in-flight futures <= 4 across generations.
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
-        in_flight = {}
-        current_gen = None
-        current_iter = iter(())
+        in_flight: dict[concurrent.futures.Future[Any], int] = {}
+        current_gen: int | None = None
+        current_iter: Any = iter(())
         current_aborted = False
         try:
             while True:
@@ -469,6 +473,7 @@ class Map(tk.Canvas):
         self.mode = tk.StringVar(value="浏览")
         self.online = tk.BooleanVar(value=False)
         self.source = tk.StringVar(value=DEFAULT_SOURCE)
+        self.source_label = tk.StringVar(value=PREVIEW_SOURCES[DEFAULT_SOURCE].label)
         self.layer = Layer()
         self.layer.set_source(DEFAULT_SOURCE)
         self.locked = False
@@ -635,7 +640,7 @@ class Map(tk.Canvas):
         self._action = "none"
         if self.locked:
             return
-        if action == "box" and min(abs(self.start[0] - e.x), abs(self.start[1] - e.y)) > 3:
+        if action == "box" and self.view and min(abs(self.start[0] - e.x), abs(self.start[1] - e.y)) > 3:
             try:
                 self.select(self.view.selection(self.start, (e.x, e.y)))
             except ValueError as exc:
@@ -695,7 +700,7 @@ class Map(tk.Canvas):
                 self.undo_vertex()
             return
         ox, oy = self._right_origin
-        if self._right_dragged and min(abs(ox - e.x), abs(oy - e.y)) > 3:
+        if self._right_dragged and self.view and min(abs(ox - e.x), abs(oy - e.y)) > 3:
             try:
                 self.select(self.view.selection((ox, oy), (e.x, e.y)))
             except ValueError as exc:
